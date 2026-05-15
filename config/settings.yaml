@@ -1,0 +1,62 @@
+# MOEX Trading Bot Configuration
+# All parameters for the trading system
+
+# Trading parameters
+trading:
+  total_capital: 1000000  # Total capital in RUB
+  position_size: 100000   # Fixed position size per trade
+  max_positions: 10       # Maximum concurrent positions
+  commission_rate: 0.0005 # 0.05% per side
+  
+  # Exit parameters
+  stop_loss_pct: 2.0      # Stop-loss percentage
+  take_profit_pct: 6.0    # Take-profit percentage
+  time_exit_hours: 4      # Hours before time-based exit check
+  time_exit_min_move_pct: 0.3  # Minimum move to avoid time exit
+  flatten_eod: false      # Close all positions at end of day
+
+# Risk management
+risk:
+  max_drawdown_pct: 10.0           # Max portfolio drawdown before halting
+  max_sector_concentration_pct: 40.0  # Max % in single sector
+  max_correlated_positions: 3      # Max positions in correlated group
+  min_expected_move_pct: 0.5       # Min expected move (5x commission)
+
+# Technical analysis parameters
+technical:
+  rsi_period: 14
+  rsi_overbought: 70.0
+  rsi_oversold: 30.0
+  macd_fast: 12
+  macd_slow: 26
+  macd_signal: 9
+  volume_avg_period: 20
+  history_days: 60        # Days of historical data to maintain
+
+# Universe screening
+universe:
+  liquidity_percentile: 80.0  # Top % by volume
+  top_n_candidates: 10        # Number of candidates to evaluate
+  min_sectors: 3              # Minimum sectors in universe
+
+# Trading schedule (MSK timezone)
+schedule:
+  weekday_start: "07:00"
+  weekday_end: "23:50"
+  weekend_start: "10:00"
+  weekend_end: "19:00"
+  poll_interval_seconds: 30   # Price polling interval
+  cycle_interval_minutes: 60  # Main cycle interval
+
+# Data settings
+data:
+  moex_base_url: "https://iss.moex.com/iss"
+  data_dir: "./data"
+  sqlite_db: "trading.db"
+  parquet_dir: "ohlcv"
+  api_rate_limit_per_second: 1.0
+
+# Logging
+log_level: "INFO"
+json_logs: true
+

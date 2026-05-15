@@ -1,0 +1,46 @@
+version: '3.8'
+
+services:
+  trading-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: moex-trading-bot
+    restart: unless-stopped
+    
+    # Environment
+    environment:
+      - CONFIG_PATH=/app/config/settings.yaml
+      - TZ=Europe/Moscow
+      - PYTHONUNBUFFERED=1
+    
+    # Persistent storage
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    
+    # Logging
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    
+    # Resource limits
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    
+    # Health check
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('https://iss.moex.com/iss')"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
