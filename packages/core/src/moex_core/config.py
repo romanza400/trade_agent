@@ -1,0 +1,125 @@
+"""Configuration management for MOEX trading bot."""
+
+from decimal import Decimal
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+import yaml
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+
+class TradingSettings(BaseSettings):
+    """Trading-related settings."""
+    total_capital: Decimal = Decimal("1000000")
+    position_size: Decimal = Decimal("100000")
+    max_positions: int = 10
+    commission_rate: Decimal = Decimal("0.0005")  # 0.05% per side
+    
+    # Exit parameters
+    stop_loss_pct: float = 2.0
+    take_profit_pct: float = 6.0
+    time_exit_hours: int = 4
+    time_exit_min_move_pct: float = 0.3
+    flatten_eod: bool = False
+
+
+class RiskSettings(BaseSettings):
+    """Risk management settings."""
+    max_drawdown_pct: float = 10.0
+    max_sector_concentration_pct: float = 40.0
+    max_correlated_positions: int = 3
+    min_expected_move_pct: float = 0.5  # 5x commission
+
+
+class TechnicalSettings(BaseSettings):
+    """Technical analysis settings."""
+    rsi_period: int = 14
+    rsi_overbought: float = 70.0
+    rsi_oversold: float = 30.0
+    macd_fast: int = 12
+    macd_slow: int = 26
+    macd_signal: int = 9
+    volume_avg_period: int = 20
+    history_days: int = 60
+
+
+class UniverseSettings(BaseSettings):
+    """Universe screening settings."""
+    liquidity_percentile: float = 80.0  # Top 80% by volume
+    top_n_candidates: int = 10
+    min_sectors: int = 3
+
+
+class ScheduleSettings(BaseSettings):
+    """Trading schedule settings (MSK timezone)."""
+    weekday_start: str = "07:00"
+    weekday_end: str = "23:50"
+    weekend_start: str = "10:00"
+    weekend_end: str = "19:00"
+    poll_interval_seconds: int = 30
+    cycle_interval_minutes: int = 60  # Run main cycle every hour
+
+
+class DataSettings(BaseSettings):
+    """Data storage and API settings."""
+    moex_base_url: str = "https://iss.moex.com/iss"
+    data_dir: Path = Path("./data")
+    sqlite_db: str = "trading.db"
+    parquet_dir: str = "ohlcv"
+    api_rate_limit_per_second: float = 1.0
+
+
+class Settings(BaseSettings):
+    """Main settings container."""
+    trading: TradingSettings = Field(default_factory=TradingSettings)
+    risk: RiskSettings = Field(default_factory=RiskSettings)
+    technical: TechnicalSettings = Field(default_factory=TechnicalSettings)
+    universe: UniverseSettings = Field(default_factory=UniverseSettings)
+    schedule: ScheduleSettings = Field(default_factory=ScheduleSettings)
+    data: DataSettings = Field(default_factory=DataSettings)
+    
+    # Logging
+    log_level: str = "INFO"
+    json_logs: bool = True
+    
+    @classmethod
+    def from_yaml(cls, path: Path) -> "Settings":
+        """Load settings from YAML file."""
+        if not path.exists():
+            return cls()
+        
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+        
+        return cls(
+            trading=TradingSettings(**data.get("trading", {})),
+            risk=RiskSettings(**data.get("risk", {})),
+            technical=TechnicalSettings(**data.get("technical", {})),
+            universe=UniverseSettings(**data.get("universe", {})),
+            schedule=ScheduleSettings(**data.get("schedule", {})),
+            data=DataSettings(**data.get("data", {})),
+            log_level=data.get("log_level", "INFO"),
+            json_logs=data.get("json_logs", True),
+        )
+
+
+_settings: Optional[Settings] = None
+
+
+def get_settings(config_path: Optional[Path] = None) -> Settings:
+    """Get or create settings instance."""
+    global _settings
+    if _settings is None:
+        if config_path is None:
+            config_path = Path("config/settings.yaml")
+        _settings = Settings.from_yaml(config_path)
+    return _settings
+
+
+def reset_settings() -> None:
+    """Reset settings (for testing)."""
+    global _settings
+    _settings = None
+
