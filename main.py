@@ -15,11 +15,12 @@ import json
 import logging
 import signal
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
+LOG_SEPARATOR = "=" * 60
 # Configure logging first
 def setup_logging(json_logs: bool = True, log_level: str = "INFO") -> None:
     """Configure structured logging."""
@@ -111,14 +112,12 @@ class TradingBot:
     async def initialize(self) -> None:
         """Initialize the bot and load state."""
         logger.info("Initializing trading bot...")
-        
-        # Load or create portfolio state
         self.portfolio = self.db.get_latest_portfolio_snapshot()
         
         if self.portfolio is None:
             logger.info("Creating new portfolio state")
             self.portfolio = PortfolioState(
-                timestamp=datetime.now(),
+                timestamp= datetime.now(timezone.utc),
                 cash=self.settings.trading.total_capital,
                 peak_equity=self.settings.trading.total_capital,
                 positions=[],
@@ -136,8 +135,7 @@ class TradingBot:
     async def run_cycle(self) -> None:
         """
         Run one complete trading cycle.
-        
-        This is the main trading loop that:
+        MAIN TRADING LOOP:
         1. Checks if market is open
         2. Screens universe
         3. Generates signals
@@ -146,12 +144,8 @@ class TradingBot:
         6. Executes trades
         7. Checks existing positions for exits
         """
-        logger.info("=" * 60)
-        logger.info("Starting trading cycle")
-        logger.info("=" * 60)
-        
+        logger.info("%s\nStarting trading cycle\n%s", LOG_SEPARATOR, LOG_SEPARATOR)
         cycle_start = datetime.now()
-        
         # Step 1: Check market status
         # is_open = await self.executor.is_market_open()
         is_open = True # TODO temporary for testing
@@ -224,7 +218,6 @@ class TradingBot:
         
         sec_info = await self.moex_client.get_security_info(ticker)
         lot_size = sec_info.get("lot_size", 1) if sec_info else 1
-        
         # Validate with risk manager
         validation = self.risk_manager.validate_trade(
             decision, self.portfolio, current_price, lot_size
@@ -263,23 +256,20 @@ class TradingBot:
         """Check existing positions for exit conditions."""
         if not self.portfolio.positions:
             return
-        
         logger.info(f"Checking {len(self.portfolio.positions)} positions for exits...")
         
-        exits = await self.monitor.single_check(self.portfolio)
+        exits = await self.monitor.single_check(self.portfolio) # TODO review this logic thoroughly
         
         for position, signal in exits:
             trade = await self.executor.execute_sell(
                 position, self.portfolio, reason=signal.exit_type
             )
-            
             if trade:
                 # Update portfolio
                 self.portfolio.positions = [
                     p for p in self.portfolio.positions if p.ticker != position.ticker
                 ]
                 self.portfolio.cash += (trade.price * trade.shares - trade.commission)
-                
                 logger.info(
                     f"Closed position: {position.ticker} | "
                     f"P&L: {trade.realized_pnl} | Reason: {signal.exit_type}"
@@ -288,19 +278,14 @@ class TradingBot:
     async def run(self) -> None:
         """Run the trading bot continuously."""
         self._running = True
-        
         await self.initialize()
-        
         cycle_interval = self.settings.schedule.cycle_interval_minutes * 60
-        
         logger.info(
             f"Bot running. Cycle interval: {self.settings.schedule.cycle_interval_minutes} minutes"
         )
-        
         while self._running:
             try:
                 await self.run_cycle()
-                
                 # Wait for next cycle or shutdown
                 try:
                     await asyncio.wait_for(
@@ -348,29 +333,19 @@ class TradingBot:
 
 
 async def main() -> None:
-    """Main entry point."""
-    # Parse config path from environment or use default
     import os
     config_path = Path(os.getenv("CONFIG_PATH", "config/settings.yaml"))
-    
-    # Setup logging
     settings = get_settings(config_path)
     setup_logging(json_logs=settings.json_logs, log_level=settings.log_level)
-    
-    logger.info("MOEX Trading Bot starting...")
-    logger.info(f"Config: {config_path}")
-    
-    # Create and run bot
+    logger.info(f"MOEX Trading Bot starting with config: {config_path}...")
     bot = TradingBot(config_path)
     
-    # Handle signals for graceful shutdown
-    def handle_signal(sig, frame):
+    def handle_graceful_shutdown_signal(sig, frame):
         logger.info(f"Received signal {sig}, requesting shutdown...")
         bot.request_shutdown()
     
-    signal.signal(signal.SIGINT, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
-    
+    signal.signal(signal.SIGINT, handle_graceful_shutdown_signal)
+    signal.signal(signal.SIGTERM, handle_graceful_shutdown_signal)
     await bot.run()
 
 

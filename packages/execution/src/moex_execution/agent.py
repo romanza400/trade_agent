@@ -89,8 +89,7 @@ class ExecutionAgent:
                 f"Insufficient cash for {ticker}: need {total_cost}, have {portfolio.cash}"
             )
             return None
-        
-        # Create trade record
+
         trade = Trade(
             ticker=ticker,
             action=DecisionAction.BUY,
@@ -100,19 +99,13 @@ class ExecutionAgent:
             status=TradeStatus.OPEN,
             commission=commission,
         )
-        
-        # Save to database
         trade.id = self.db.save_trade(trade)
-        
-        # Log the execution
         logger.info(
             f"EXECUTED BUY: {ticker} x{shares} @ {current_price} "
             f"(value: {trade_value}, commission: {commission})"
         )
-        
         # In MVP, we simulate immediate fill at current price
-        # In production, we would use broker API and handle partial fills
-        
+        # TODO do we need to use broker API and handle partial fills
         return trade
     
     async def execute_sell(
@@ -165,17 +158,13 @@ class ExecutionAgent:
             realized_pnl=realized_pnl,
             exit_reason=reason,
         )
-        
-        # Save to database
         trade.id = self.db.save_trade(trade)
         
-        # Log the execution
         pnl_str = f"+{realized_pnl}" if realized_pnl > 0 else str(realized_pnl)
         logger.info(
             f"EXECUTED SELL: {ticker} x{shares} @ {current_price} "
             f"(P&L: {pnl_str}, reason: {reason})"
         )
-        
         return trade
     
     def create_position(
@@ -186,7 +175,6 @@ class ExecutionAgent:
         stop_loss, take_profit = self.risk_manager.calculate_position_limits(
             trade.price
         )
-        
         return Position(
             ticker=trade.ticker,
             shares=trade.shares,

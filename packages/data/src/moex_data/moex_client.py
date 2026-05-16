@@ -86,53 +86,42 @@ class MoexISSClient:
             f"{self.base_url}/engines/{self.ENGINE}/markets/{self.MARKET}"
             f"/boards/{self.BOARD}/securities/{ticker}/candles.json"
         )
-
         params = {"interval": interval}
         if start_date:
             params["from"] = start_date.strftime("%Y-%m-%d")
         if end_date:
             params["till"] = end_date.strftime("%Y-%m-%d")
-
         candles: list[OHLCV] = []
         start = 0
-
         while True:
             params["start"] = start
             data = await self._request(url, params)
-
             # Parse response - ISS returns data in a specific format
             candle_data = self._parse_candles_response(data, ticker)
             if not candle_data:
                 break
-
             candles.extend(candle_data)
-
             # Check if we need to paginate
             if len(candle_data) < 500:  # Default page size
                 break
             start += len(candle_data)
-
         logger.info(f"Fetched {len(candles)} candles for {ticker}")
         return candles
 
     def _parse_candles_response(self, data: dict, ticker: str) -> list[OHLCV]:
         """Parse MOEX candles API response."""
         candles = []
-
         # ISS extended JSON format has array structure
         if not isinstance(data, list) or len(data) < 2:
             return candles
-
         # Find the candles data block
         candles_block = None
         for block in data:
             if isinstance(block, dict) and "candles" in block:
                 candles_block = block["candles"]
                 break
-
         if not candles_block or not isinstance(candles_block, list):
             return candles
-
         for row in candles_block:
             if not isinstance(row, dict):
                 continue
@@ -157,7 +146,6 @@ class MoexISSClient:
                 logger.warning(f"Failed to parse candle row: {e}")
                 continue
         return candles
-
         # columns = candles_block.get("columns", [])
         # data_rows = candles_block.get("data", [])
         #
@@ -267,39 +255,30 @@ class MoexISSClient:
         """
         end_date = datetime.now()
         start_date = end_date - timedelta(days=days)
-
         candles = await self.get_candles(ticker, interval, start_date, end_date)
-
         if not candles:
             return pd.DataFrame()
-
         df = pd.DataFrame([c.model_dump() for c in candles])
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         df = df.set_index("timestamp").sort_index()
-
         # Convert Decimal columns to float for pandas-ta compatibility
         for col in ["open", "high", "low", "close", "value"]:
             if col in df.columns:
                 df[col] = df[col].astype(float)
-
         return df
 
     async def is_trading_session(self) -> bool:
         """Check if the exchange is currently in a trading session."""
-        # This is a simplified check - in production, query MOEX API for session state
+        # TODO Simplified check (taken from Q&A), do we need it at all? Query MOEX API for session state?
         now = datetime.now()
         weekday = now.weekday()
-
-        # Parse schedule settings
         schedule = self.settings.schedule
-
         if weekday < 5:  # Weekday
             start = datetime.strptime(schedule.weekday_start, "%H:%M").time()
             end = datetime.strptime(schedule.weekday_end, "%H:%M").time()
         else:  # Weekend
             start = datetime.strptime(schedule.weekend_start, "%H:%M").time()
             end = datetime.strptime(schedule.weekend_end, "%H:%M").time()
-
         current_time = now.time()
         return start <= current_time <= end
 

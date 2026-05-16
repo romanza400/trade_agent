@@ -59,19 +59,15 @@ class OHLCVStorage:
     ) -> pd.DataFrame:
         """Load OHLCV candles from parquet file."""
         file_path = self._get_file_path(ticker)
-        
         if not file_path.exists():
             logger.warning(f"No data file found for {ticker}")
             return pd.DataFrame()
-        
         df = pd.read_parquet(file_path)
         df["timestamp"] = pd.to_datetime(df["timestamp"])
-        
         if start_date:
             df = df[df["timestamp"] >= start_date]
         if end_date:
             df = df[df["timestamp"] <= end_date]
-        
         return df.sort_values("timestamp")
     
     def get_latest_timestamp(self, ticker: str) -> Optional[datetime]:

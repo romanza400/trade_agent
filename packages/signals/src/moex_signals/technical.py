@@ -38,17 +38,13 @@ class TechnicalAnalyzer:
         if df.empty or len(df) < self.tech.macd_slow + self.tech.macd_signal:
             logger.warning(f"Insufficient data for {ticker}: {len(df)} rows")
             return None
-        
         try:
             # Ensure we're working with float types
             close = df["close"].astype(float)
             volume = df["volume"].astype(float)
-            
             # Calculate RSI
             rsi_series = ta.rsi(close, length=self.tech.rsi_period)
-            # rsi_series = []
             rsi = float(rsi_series.iloc[-1]) if rsi_series is not None and not rsi_series.empty else None
-            
             # Calculate MACD
             macd_df = ta.macd(
                 close,
@@ -56,8 +52,6 @@ class TechnicalAnalyzer:
                 slow=self.tech.macd_slow,
                 signal=self.tech.macd_signal,
             )
-            # macd_df= None
-            
             macd_val = None
             macd_signal_val = None
             macd_hist = None
@@ -73,22 +67,18 @@ class TechnicalAnalyzer:
                     macd_signal_val = float(macd_df[signal_col].iloc[-1])
                 if hist_col in macd_df.columns:
                     macd_hist = float(macd_df[hist_col].iloc[-1])
-            
             # Calculate volume ratio
             avg_volume = volume.rolling(window=self.tech.volume_avg_period).mean()
             current_volume = float(volume.iloc[-1])
             avg_vol = float(avg_volume.iloc[-1]) if not pd.isna(avg_volume.iloc[-1]) else current_volume
             volume_ratio = current_volume / avg_vol if avg_vol > 0 else 1.0
-            
             # Determine signal characteristics
             rsi_extreme = False
             macd_crossover = False
             volume_spike = volume_ratio > 1.0
-            
             # RSI extremes
             if rsi is not None:
                 rsi_extreme = rsi < self.tech.rsi_oversold or rsi > self.tech.rsi_overbought
-            
             # MACD crossover (check if histogram changed sign recently)
             if macd_df is not None and len(macd_df) >= 2:
                 hist_col = f"MACDh_{self.tech.macd_fast}_{self.tech.macd_slow}_{self.tech.macd_signal}"
@@ -97,12 +87,10 @@ class TechnicalAnalyzer:
                     curr_hist = float(macd_df[hist_col].iloc[-1])
                     # Crossover if signs are different
                     macd_crossover = (prev_hist < 0 < curr_hist) or (prev_hist > 0 > curr_hist)
-            
             # Calculate composite score and direction
             direction, confidence, composite_score = self._calculate_signal(
                 rsi, macd_hist, volume_ratio, rsi_extreme, macd_crossover, volume_spike
             )
-            
             return TechnicalSignal(
                 ticker=ticker,
                 timestamp=datetime.now(),

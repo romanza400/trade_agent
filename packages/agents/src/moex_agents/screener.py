@@ -71,7 +71,6 @@ class UniverseScreener:
                 # Get volume stats
                 vol_stats = self.analyzer.get_volume_stats(df)
                 volume_data[ticker] = vol_stats["avg_20d"]
-                
                 # Create candidate
                 candidate = UniverseCandidate(
                     ticker=ticker,
@@ -97,22 +96,17 @@ class UniverseScreener:
         
         # Apply liquidity filter (top 80% by volume)
         candidates = self._apply_liquidity_filter(candidates)
-        
         # Apply sector diversification
         candidates = self._ensure_sector_diversity(candidates)
-        
         # Sort by absolute composite score (stronger signals first)
         candidates.sort(key=lambda c: abs(c.composite_score), reverse=True)
-        
         # Take top N
         top_n = self.settings.universe.top_n_candidates
         result = candidates[:top_n]
-        
         logger.info(
             f"Universe screening complete: {len(result)} candidates "
             f"from {len(set(c.sector for c in result))} sectors"
         )
-        
         return result
     
     async def _get_or_fetch_data(self, ticker: str) -> pd.DataFrame:
