@@ -7,6 +7,8 @@ dependencies = [
     "moex-core",
     "moex-data",
     "moex-signals",
+    "moex-boosting",
+    "moex-news",
 ]
 
 [build-system]
@@ -20,4 +22,6 @@ packages = ["src/moex_agents"]
 moex-core = { workspace = true }
 moex-data = { workspace = true }
 moex-signals = { workspace = true }
+moex-boosting = { workspace = true }
+moex-news = { workspace = true }
 
