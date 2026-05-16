@@ -11,12 +11,15 @@ dependencies = [
     "moex-agents",
     "moex-risk",
     "moex-execution",
+    "moex-boosting",
+    "moex-news",
     "pandas>=3.0.3",
 #    "numpy<2",
     "numpy",
     "pandas-ta",
     "pyarrow>=24.0.0",
     "pytest>=9.0.3",
+    "scikit-learn>=1.0",
 ]
 
 [dependency-groups]
@@ -39,6 +42,8 @@ moex-signals = { workspace = true }
 moex-agents = { workspace = true }
 moex-risk = { workspace = true }
 moex-execution = { workspace = true }
+moex-boosting = { workspace = true }
+moex-news = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]
