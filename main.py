@@ -3,11 +3,13 @@ MOEX Trading Bot - Main Entry Point
 
 Orchestrates the daily trading cycle:
 1. Screen universe of tickers
-2. Generate technical signals
-3. Make trading decisions via Judge Agent
+2. Generate technical signals (boosting model)
+3. Make trading decisions via Judge Agent (LLM-based)
 4. Validate with Risk Manager
 5. Execute trades
 6. Monitor positions
+
+BORROWED: Integrated with ML boosting model and LLM news agent from team-40-romalev.
 """
 
 import asyncio
@@ -135,11 +137,14 @@ class TradingBot:
     async def run_cycle(self) -> None:
         """
         Run one complete trading cycle.
+        
+        BORROWED: Updated to use boosting model and LLM decisions from team-40-romalev.
+        
         MAIN TRADING LOOP:
         1. Checks if market is open
         2. Screens universe
-        3. Generates signals
-        4. Makes decisions
+        3. Generates boosting signals (ML model)
+        4. Makes LLM-based decisions
         5. Validates with risk manager
         6. Executes trades
         7. Checks existing positions for exits
@@ -167,15 +172,37 @@ class TradingBot:
         logger.info(f"Universe: {len(candidates)} candidates")
         self.db.log_universe_screen(candidates)
         
-        # Step 4: Generate technical signals
-        logger.info("Step 2: Generating technical signals...")
-        signals = await self.signal_agent.generate_signals(candidates)
+        # Step 4: Generate boosting signals (ML model)
+        # BORROWED: Uses boosting model from team-40-romalev
+        logger.info("Step 2: Generating boosting signals...")
+        boosting_signals = await self.signal_agent.generate_boosting_signals(candidates)
         
-        # Step 5: Make trading decisions
-        logger.info("Step 3: Making trading decisions...")
-        decisions = self.judge.batch_decide(candidates, signals)
+        # Fallback to technical signals if boosting not available
+        if not boosting_signals:
+            logger.warning("No boosting signals, falling back to technical analysis")
+            signals = await self.signal_agent.generate_signals(candidates)
+            decisions = self.judge.batch_decide(candidates, signals)
+        else:
+            # Step 5: Get current prices for LLM decisions
+            logger.info("Step 3: Getting current prices...")
+            tickers = [c.ticker for c in candidates if c.ticker in boosting_signals]
+            current_prices = await self.moex_client.get_current_prices(tickers)
+            
+            # Convert Decimal prices to float for LLM
+            prices_float = {k: float(v) for k, v in current_prices.items()}
+            
+            # Step 6: Make LLM-based trading decisions
+            # BORROWED: Uses LLM decision logic from team-40-romalev
+            logger.info("Step 4: Making LLM-based trading decisions...")
+            decisions = self.judge.batch_decide_with_llm(
+                candidates=candidates,
+                boosting_signals=boosting_signals,
+                current_prices=prices_float,
+                cash_rub=float(self.portfolio.cash),
+                open_positions=len(self.portfolio.positions),
+            )
         
-        # Step 6: Filter for actionable decisions (BUY only for MVP)
+        # Step 7: Filter for actionable decisions (BUY only for MVP)
         buy_decisions = [d for d in decisions if d.action == DecisionAction.BUY]
         
         if not buy_decisions:
@@ -183,11 +210,11 @@ class TradingBot:
         else:
             logger.info(f"{len(buy_decisions)} BUY decisions to validate")
         
-        # Step 7: Validate and execute trades
+        # Step 8: Validate and execute trades
         for decision in buy_decisions:
             await self._process_buy_decision(decision)
         
-        # Step 8: Update portfolio snapshot
+        # Step 9: Update portfolio snapshot
         self.portfolio.timestamp = datetime.now()
         
         # Update peak equity if current equity is higher
