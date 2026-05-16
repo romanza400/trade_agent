@@ -1,6 +1,13 @@
 # MOEX Trading Bot Configuration
 # All parameters for the trading system
 
+# Broker configuration
+# Supported brokers: "paper" (simulation), "arenago" (test environment)
+# Environment variables required for Arenago: ARENAGO_API_TOKEN
+broker:
+  type: "arenago"                    # "paper" for simulation, "arenago" for test trading
+  portfolio_name: "moex_trading_bot" # Portfolio/bot name for Arenago API
+
 # Trading parameters
 trading:
   total_capital: 1000000  # Total capital in RUB

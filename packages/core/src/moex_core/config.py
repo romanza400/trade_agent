@@ -1,7 +1,6 @@
 """Configuration management for MOEX trading bot."""
 
 from decimal import Decimal
-from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -70,6 +69,10 @@ class DataSettings(BaseSettings):
     parquet_dir: str = "ohlcv"
     api_rate_limit_per_second: float = 1.0
 
+class BrokerSettings(BaseSettings):
+    """Broker configuration."""
+    type: str = "arenago"  # "paper" or "arenago"
+    portfolio_name: str = "moex_trading_bot"  # Portfolio/bot name for Arenago
 
 class BoostingSettings(BaseSettings):
     """ML boosting model settings."""
@@ -106,6 +109,7 @@ class Settings(BaseSettings):
     universe: UniverseSettings = Field(default_factory=UniverseSettings)
     schedule: ScheduleSettings = Field(default_factory=ScheduleSettings)
     data: DataSettings = Field(default_factory=DataSettings)
+    broker: BrokerSettings = Field(default_factory=BrokerSettings)
     boosting: BoostingSettings = Field(default_factory=BoostingSettings)
     news: NewsSettings = Field(default_factory=NewsSettings)
     
@@ -129,6 +133,7 @@ class Settings(BaseSettings):
             universe=UniverseSettings(**data.get("universe", {})),
             schedule=ScheduleSettings(**data.get("schedule", {})),
             data=DataSettings(**data.get("data", {})),
+            broker=BrokerSettings(**data.get("broker", {})),
             boosting=BoostingSettings(**data.get("boosting", {})),
             news=NewsSettings(**data.get("news", {})),
             log_level=data.get("log_level", "INFO"),

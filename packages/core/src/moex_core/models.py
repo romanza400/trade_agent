@@ -131,6 +131,7 @@ class Trade(BaseModel):
     timestamp: datetime
     status: TradeStatus = TradeStatus.PENDING
     commission: Decimal = Decimal("0")
+    order_id: Optional[str] = None
     
     # For closed trades
     exit_price: Optional[Decimal] = None
