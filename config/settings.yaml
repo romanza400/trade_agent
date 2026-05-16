@@ -56,6 +56,29 @@ data:
   parquet_dir: "ohlcv"
   api_rate_limit_per_second: 1.0
 
+# ML Boosting model settings
+boosting:
+  enabled: true
+  model_path: "data/artifacts/model.pkl"
+  features_path: "data/artifacts/features.pkl"
+  fill_values_path: "data/artifacts/fill_values.pkl"
+  cache_dir: "data/cache"
+  lookback_days: 45            # Days of data for prediction
+  warmup_days: 180             # Warmup for indicator stability
+  candle_period: "3h"          # 3-hour candles (model training interval)
+  strong_bullish_threshold: 0.58  # proba_up >= this = strong long
+  strong_bearish_threshold: 0.42  # proba_up <= this = strong short
+
+# News sentiment and LLM settings
+news:
+  enabled: true
+  llm_base_url: "https://polza.ai/api/v1"
+  llm_model: "deepseek/deepseek-v4-pro"
+  llm_timeout_sec: 90
+  news_days_back: 14           # Days of news to fetch
+  news_limit: 30               # Max news items per ticker
+  min_confidence: 5            # 0-10 scale, below = skip
+
 # Logging
 log_level: "INFO"
 json_logs: true

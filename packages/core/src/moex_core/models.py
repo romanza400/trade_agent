@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -180,4 +180,69 @@ class UniverseCandidate(BaseModel):
     macd_histogram: Optional[float] = None
     passes_liquidity: bool = True
     passes_technical: bool = True
+
+
+class BoostingSignal(BaseModel):
+    """Signal from the ML boosting model."""
+    ticker: str
+    timestamp: datetime
+    proba_up: float = Field(ge=0.0, le=1.0)  # Probability price goes up
+    pred_up: bool  # Binary prediction
+    signal_strength: float = Field(ge=0.0, le=1.0)  # Distance from 0.5
+    close_price: float
+    
+    @property
+    def is_bullish(self) -> bool:
+        """Whether prediction is bullish (proba > 0.5)."""
+        return self.proba_up > 0.5
+    
+    @property
+    def is_strong_signal(self) -> bool:
+        """Whether this is a strong signal (proba >= 0.58 or <= 0.42)."""
+        return self.proba_up >= 0.58 or self.proba_up <= 0.42
+    
+    @property
+    def direction(self) -> SignalDirection:
+        """Convert to SignalDirection."""
+        if self.proba_up >= 0.58:
+            return SignalDirection.BULLISH
+        elif self.proba_up <= 0.42:
+            return SignalDirection.BEARISH
+        else:
+            return SignalDirection.NEUTRAL
+
+
+LLMAction = Literal["long", "short", "skip"]
+
+
+class LLMTradeDecision(BaseModel):
+    """Trade decision from LLM-based news agent."""
+    ticker: str
+    timestamp: datetime
+    action: LLMAction
+    summary: str
+    confidence: int = Field(ge=0, le=10)  # 0-10 scale
+    reasons: list[str] = Field(default_factory=list)
+    risk_flags: list[str] = Field(default_factory=list)
+    news_count: int = 0
+    model: Optional[str] = None
+    
+    @property
+    def is_actionable(self) -> bool:
+        """Whether this decision suggests taking action."""
+        return self.action != "skip"
+    
+    @property
+    def is_bullish(self) -> bool:
+        """Whether this is a bullish (long) decision."""
+        return self.action == "long"
+    
+    def to_decision_action(self) -> DecisionAction:
+        """Convert LLM action to DecisionAction."""
+        if self.action == "long":
+            return DecisionAction.BUY
+        elif self.action == "short":
+            return DecisionAction.SELL
+        else:
+            return DecisionAction.HOLD
 

@@ -71,6 +71,33 @@ class DataSettings(BaseSettings):
     api_rate_limit_per_second: float = 1.0
 
 
+class BoostingSettings(BaseSettings):
+    """ML boosting model settings."""
+    enabled: bool = True
+    model_path: str = "data/artifacts/model.pkl"
+    features_path: str = "data/artifacts/features.pkl"
+    fill_values_path: str = "data/artifacts/fill_values.pkl"
+    cache_dir: str = "data/cache"
+    lookback_days: int = 45
+    warmup_days: int = 180
+    candle_period: str = "3h"  # 3-hour candles for model
+    # Signal thresholds
+    strong_bullish_threshold: float = 0.58  # proba_up >= this = strong long
+    strong_bearish_threshold: float = 0.42  # proba_up <= this = strong short
+
+
+class NewsSettings(BaseSettings):
+    """News sentiment and LLM settings."""
+    enabled: bool = True
+    llm_base_url: str = "https://polza.ai/api/v1"
+    llm_model: str = "deepseek/deepseek-v4-pro"
+    llm_timeout_sec: int = 90
+    news_days_back: int = 14
+    news_limit: int = 30
+    # Decision thresholds
+    min_confidence: int = 5  # 0-10 scale, decisions below this are treated as skip
+
+
 class Settings(BaseSettings):
     """Main settings container."""
     trading: TradingSettings = Field(default_factory=TradingSettings)
@@ -79,6 +106,8 @@ class Settings(BaseSettings):
     universe: UniverseSettings = Field(default_factory=UniverseSettings)
     schedule: ScheduleSettings = Field(default_factory=ScheduleSettings)
     data: DataSettings = Field(default_factory=DataSettings)
+    boosting: BoostingSettings = Field(default_factory=BoostingSettings)
+    news: NewsSettings = Field(default_factory=NewsSettings)
     
     # Logging
     log_level: str = "INFO"
@@ -100,6 +129,8 @@ class Settings(BaseSettings):
             universe=UniverseSettings(**data.get("universe", {})),
             schedule=ScheduleSettings(**data.get("schedule", {})),
             data=DataSettings(**data.get("data", {})),
+            boosting=BoostingSettings(**data.get("boosting", {})),
+            news=NewsSettings(**data.get("news", {})),
             log_level=data.get("log_level", "INFO"),
             json_logs=data.get("json_logs", True),
         )

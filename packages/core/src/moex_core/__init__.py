@@ -13,6 +13,9 @@ from moex_core.models import (
     Trade,
     TradeStatus,
     UniverseCandidate,
+    BoostingSignal,
+    LLMTradeDecision,
+    LLMAction,
 )
 from moex_core.config import Settings, get_settings
 from moex_core.constants import ALLOWED_TICKERS, TICKER_SECTORS, CORRELATED_GROUPS
@@ -30,6 +33,9 @@ __all__ = [
     "Trade",
     "TradeStatus",
     "UniverseCandidate",
+    "BoostingSignal",
+    "LLMTradeDecision",
+    "LLMAction",
     "Settings",
     "get_settings",
     "ALLOWED_TICKERS",
