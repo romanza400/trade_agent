@@ -349,6 +349,7 @@ class TradingBot:
             self.db.save_portfolio_snapshot(self.portfolio)
         
         # Close connections
+        await self.executor.close()
         await self.moex_client.close()
         self.db.close()
         

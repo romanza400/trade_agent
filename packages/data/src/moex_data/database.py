@@ -58,6 +58,7 @@ class DatabaseManager:
                 timestamp TEXT NOT NULL,
                 status TEXT NOT NULL,
                 commission REAL DEFAULT 0,
+                order_id TEXT,
                 exit_price REAL,
                 exit_time TEXT,
                 realized_pnl REAL,
@@ -129,6 +130,7 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_trades_ticker ON trades(ticker);
             CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades(timestamp);
             CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
+            CREATE INDEX IF NOT EXISTS idx_trades_order_id ON trades(order_id);
             CREATE INDEX IF NOT EXISTS idx_decisions_ticker ON decisions(ticker);
             CREATE INDEX IF NOT EXISTS idx_decisions_timestamp ON decisions(timestamp);
             CREATE INDEX IF NOT EXISTS idx_event_logs_timestamp ON event_logs(timestamp);
@@ -145,8 +147,8 @@ class DatabaseManager:
         cursor = conn.execute(
             """
             INSERT INTO trades (ticker, action, shares, price, timestamp, status, commission,
-                              exit_price, exit_time, realized_pnl, exit_reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              order_id, exit_price, exit_time, realized_pnl, exit_reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade.ticker,
@@ -156,6 +158,7 @@ class DatabaseManager:
                 trade.timestamp.isoformat(),
                 trade.status.value,
                 float(trade.commission),
+                trade.order_id,
                 float(trade.exit_price) if trade.exit_price else None,
                 trade.exit_time.isoformat() if trade.exit_time else None,
                 float(trade.realized_pnl) if trade.realized_pnl else None,
