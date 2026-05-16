@@ -153,7 +153,8 @@ class TradingBot:
         cycle_start = datetime.now()
         
         # Step 1: Check market status
-        is_open = await self.executor.is_market_open()
+        # is_open = await self.executor.is_market_open()
+        is_open = True # TODO temporary for testing
         if not is_open:
             logger.info("Market is closed, skipping cycle")
             return
