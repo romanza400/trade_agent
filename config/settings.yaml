@@ -6,7 +6,7 @@
 # Environment variables required for Arenago: ARENAGO_API_TOKEN
 broker:
   type: "arenago"                    # "paper" for simulation, "arenago" for test trading
-  portfolio_name: "moex_trading_bot" # Portfolio/bot name for Arenago API
+  portfolio_name: "YA_week"          # Portfolio/bot name for Arenago API
 
 # Trading parameters
 trading:

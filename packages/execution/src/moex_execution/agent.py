@@ -1,7 +1,6 @@
 """Execution Agent - places orders and manages trade lifecycle."""
 
 import logging
-from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
@@ -18,96 +17,159 @@ from moex_core import (
 from moex_data import DatabaseManager, MoexISSClient
 from moex_risk import RiskManager
 
+from .broker import (
+    BaseBroker,
+    OrderSide,
+    create_broker,
+)
+
 logger = logging.getLogger(__name__)
 
 
 class ExecutionAgent:
     """
     Execution agent for order placement and trade management.
-    
-    For MVP, this agent:
-    - Places market orders (mocked - no real broker API)
-    - Tracks position entries and exits
-    - Calculates commissions
-    - Updates portfolio state
-    
-    In Phase 2, this will integrate with a real broker API.
+
+    Supports multiple broker backends:
+    - Paper trading: Simulates orders with real MOEX prices
+    - Arenago: Test environment trading via Arenago API
+
+    Usage:
+        # Paper trading
+        agent = ExecutionAgent(moex_client, db, risk_manager, broker_type="paper")
+
+        # Arenago test trading (requires ARENAGO_API_TOKEN env var)
+        agent = ExecutionAgent(
+            moex_client, db, risk_manager, broker_type="arenago"
+        )
     """
-    
+
     def __init__(
         self,
         moex_client: MoexISSClient,
         db: DatabaseManager,
         risk_manager: RiskManager,
         settings: Optional[Settings] = None,
+        broker_type: str = "paper",
+        broker: Optional[BaseBroker] = None,
     ):
         self.moex_client = moex_client
         self.db = db
         self.risk_manager = risk_manager
         self.settings = settings or get_settings()
-    
+
+        # Initialize broker
+        if broker is not None:
+            self._broker = broker
+        else:
+            # Pass portfolio_name for Arenago broker
+            broker_kwargs = {
+                "commission_rate": float(self.settings.trading.commission_rate),
+            }
+            if broker_type == "arenago":
+                broker_kwargs["portfolio_name"] = self.settings.broker.portfolio_name
+            
+            self._broker = create_broker(
+                broker_type=broker_type,
+                moex_client=moex_client,
+                **broker_kwargs,
+            )
+
+        logger.info(
+            f"ExecutionAgent initialized with {type(self._broker).__name__}"
+        )
+
+    @property
+    def broker(self) -> BaseBroker:
+        """Get the broker instance."""
+        return self._broker
+
     async def execute_buy(
         self,
         decision: TradeDecision,
         portfolio: PortfolioState,
     ) -> Optional[Trade]:
         """
-        Execute a BUY order.
-        
+        Execute a BUY order via broker.
+
         Args:
             decision: Trade decision with position sizing
             portfolio: Current portfolio state
-            
+
         Returns:
             Trade object if successful, None otherwise
         """
         ticker = decision.ticker
-        
+
         if decision.action != DecisionAction.BUY:
             logger.warning(f"execute_buy called with non-BUY decision for {ticker}")
             return None
-        
+
         if decision.shares is None or decision.shares <= 0:
             logger.error(f"Invalid shares for {ticker}: {decision.shares}")
             return None
-        
-        # Get current market price
+
+        shares = decision.shares
+
+        # Get current price for pre-trade validation
         current_price = await self.moex_client.get_current_price(ticker)
         if current_price is None:
             logger.error(f"Could not get current price for {ticker}")
             return None
-        
-        # Calculate trade value and commission
-        shares = decision.shares
-        trade_value = current_price * Decimal(shares)
-        commission = self.risk_manager.calculate_commission(trade_value)
-        
-        # Check if we have enough cash (including commission)
-        total_cost = trade_value + commission
-        if portfolio.cash < total_cost:
+
+        # Estimate trade value and check cash
+        estimated_value = current_price * Decimal(shares)
+        estimated_commission = self.risk_manager.calculate_commission(
+            estimated_value
+        )
+        total_estimated_cost = estimated_value + estimated_commission
+
+        if portfolio.cash < total_estimated_cost:
             logger.warning(
-                f"Insufficient cash for {ticker}: need {total_cost}, have {portfolio.cash}"
+                f"Insufficient cash for {ticker}: need ~{total_estimated_cost}, have {portfolio.cash}"
             )
             return None
 
+        # Check if market is open
+        if not await self._broker.is_market_open():
+            logger.warning(f"Market is closed, cannot execute buy for {ticker}")
+            return None
+
+        # Place order via broker
+        logger.info(f"Placing BUY order: {ticker} x{shares}")
+        result = await self._broker.place_market_order(
+            ticker=ticker,
+            side=OrderSide.BUY,
+            shares=shares,
+        )
+
+        if not result.is_filled:
+            logger.error(
+                f"BUY order failed for {ticker}: {result.status.value} - {result.message}"
+            )
+            return None
+
+        # Create trade record from execution result
         trade = Trade(
             ticker=ticker,
             action=DecisionAction.BUY,
-            shares=shares,
-            price=current_price,
-            timestamp=datetime.now(),
+            shares=result.filled_shares,
+            price=result.average_price,
+            timestamp=result.timestamp,
             status=TradeStatus.OPEN,
-            commission=commission,
+            commission=result.commission,
+            order_id=result.order_id,
         )
         trade.id = self.db.save_trade(trade)
+
         logger.info(
-            f"EXECUTED BUY: {ticker} x{shares} @ {current_price} "
-            f"(value: {trade_value}, commission: {commission})"
+            f"EXECUTED BUY: {ticker} x{result.filled_shares} @ {result.average_price} "
+            f"(value: {result.total_value}, commission: {result.commission}, "
+            f"order_id: {result.order_id})"
         )
-        # In MVP, we simulate immediate fill at current price
-        # TODO do we need to use broker API and handle partial fills
+
         return trade
-    
+
     async def execute_sell(
         self,
         position: Position,
@@ -115,58 +177,72 @@ class ExecutionAgent:
         reason: str = "manual",
     ) -> Optional[Trade]:
         """
-        Execute a SELL order to close a position.
-        
+        Execute a SELL order to close a position via broker.
+
         Args:
             position: Position to close
             portfolio: Current portfolio state
             reason: Exit reason (stop-loss, take-profit, time-based, manual)
-            
+
         Returns:
             Trade object if successful, None otherwise
         """
         ticker = position.ticker
-        
-        # Get current market price
-        current_price = await self.moex_client.get_current_price(ticker)
-        if current_price is None:
-            logger.error(f"Could not get current price for {ticker}")
-            return None
-        
         shares = position.shares
-        trade_value = current_price * Decimal(shares)
-        commission = self.risk_manager.calculate_commission(trade_value)
-        
+
+        # Check if market is open
+        if not await self._broker.is_market_open():
+            logger.warning(f"Market is closed, cannot execute sell for {ticker}")
+            return None
+
+        # Place sell order via broker
+        logger.info(f"Placing SELL order: {ticker} x{shares} (reason: {reason})")
+        result = await self._broker.place_market_order(
+            ticker=ticker,
+            side=OrderSide.SELL,
+            shares=shares,
+        )
+
+        if not result.is_filled:
+            logger.error(
+                f"SELL order failed for {ticker}: {result.status.value} - {result.message}"
+            )
+            return None
+
         # Calculate P&L
         entry_value = position.entry_price * Decimal(shares)
+        exit_value = result.average_price * Decimal(result.filled_shares)
+
         # Account for both entry and exit commissions
         entry_commission = self.risk_manager.calculate_commission(entry_value)
-        total_commission = entry_commission + commission
-        realized_pnl = (trade_value - entry_value) - total_commission
-        
+        total_commission = entry_commission + result.commission
+        realized_pnl = (exit_value - entry_value) - total_commission
+
         # Create trade record
         trade = Trade(
             ticker=ticker,
             action=DecisionAction.SELL,
-            shares=shares,
-            price=current_price,
-            timestamp=datetime.now(),
+            shares=result.filled_shares,
+            price=result.average_price,
+            timestamp=result.timestamp,
             status=TradeStatus.CLOSED,
-            commission=commission,
-            exit_price=current_price,
-            exit_time=datetime.now(),
+            commission=result.commission,
+            order_id=result.order_id,
+            exit_price=result.average_price,
+            exit_time=result.timestamp,
             realized_pnl=realized_pnl,
             exit_reason=reason,
         )
         trade.id = self.db.save_trade(trade)
-        
-        pnl_str = f"+{realized_pnl}" if realized_pnl > 0 else str(realized_pnl)
+
+        pnl_str = f"+{realized_pnl:.2f}" if realized_pnl > 0 else f"{realized_pnl:.2f}"
         logger.info(
-            f"EXECUTED SELL: {ticker} x{shares} @ {current_price} "
-            f"(P&L: {pnl_str}, reason: {reason})"
+            f"EXECUTED SELL: {ticker} x{result.filled_shares} @ {result.average_price} "
+            f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
         )
+
         return trade
-    
+
     def create_position(
         self,
         trade: Trade,
@@ -184,8 +260,40 @@ class ExecutionAgent:
             stop_loss_price=stop_loss,
             take_profit_price=take_profit,
         )
-    
+
     async def is_market_open(self) -> bool:
         """Check if the market is currently open for trading."""
-        return await self.moex_client.is_trading_session()
+        return await self._broker.is_market_open()
 
+    async def sync_positions_with_broker(self) -> dict[str, int]:
+        """
+        Sync positions with broker.
+
+        Returns:
+            Dict of ticker -> shares from broker
+        """
+        return await self._broker.get_positions()
+    
+    async def get_broker_trades_today(self) -> list[dict]:
+        """
+        Get today's trades from broker.
+        
+        Useful for logging and reconciliation with Arenago.
+        
+        Returns:
+            List of trade dictionaries
+        """
+        return await self._broker.get_trades_today()
+    
+    async def get_broker_portfolio(self) -> dict:
+        """
+        Get full portfolio state from broker.
+        
+        Returns:
+            Portfolio dict with positions, trades, etc.
+        """
+        return await self._broker.get_portfolio()
+
+    async def close(self) -> None:
+        """Close broker connection."""
+        await self._broker.close()
