@@ -100,7 +100,11 @@ class TradingBot:
         )
         self.judge = JudgeAgent(self.settings)
         self.executor = ExecutionAgent(
-            self.moex_client, self.db, self.risk_manager, self.settings
+            self.moex_client,
+            self.db,
+            self.risk_manager,
+            self.settings,
+            broker_type=self.settings.broker.type,
         )
         self.monitor = PositionMonitor(
             self.moex_client, self.db, self.risk_manager, self.settings

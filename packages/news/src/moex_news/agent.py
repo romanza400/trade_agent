@@ -27,6 +27,7 @@ Action = Literal["long", "short", "skip"]
 @dataclass
 class NewsAgentInput:
     """Input for the news sentiment agent."""
+
     ticker: str
     current_price: float
     boosting_proba_up: float  # Probability from ML model
@@ -38,17 +39,18 @@ class NewsAgentInput:
 @dataclass
 class NewsAgentDecision:
     """Decision from the LLM-based news agent."""
+
     action: Action
     summary: str
     confidence: int  # 0-10 scale
     reasons: list[str] = field(default_factory=list)
     risk_flags: list[str] = field(default_factory=list)
-    
+
     @property
     def is_actionable(self) -> bool:
         """Whether this decision suggests taking action (not skip)."""
         return self.action != "skip"
-    
+
     @property
     def is_bullish(self) -> bool:
         """Whether this is a bullish (long) decision."""
@@ -70,7 +72,9 @@ def _extract_json_object_from_text(text: str) -> dict[str, Any]:
         pass
 
     # Try fenced code block
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.IGNORECASE | re.DOTALL)
+    fenced = re.search(
+        r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.IGNORECASE | re.DOTALL
+    )
     if fenced:
         try:
             parsed = json.loads(fenced.group(1))
@@ -113,6 +117,74 @@ def _extract_json_object_from_text(text: str) -> dict[str, Any]:
                         break
 
     raise RuntimeError(f"LLM returned non-JSON:\n{raw[:500]}")
+
+
+def _coerce_decision_payload_from_text(text: str) -> dict[str, Any]:
+    """
+    Build a decision payload from partially valid JSON/free-form LLM text.
+
+    This is a strict fallback parser: it extracts only known fields and
+    returns a normalized dict suitable for _validate_decision().
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise RuntimeError("LLM returned empty response")
+
+    # Remove markdown fences if present.
+    raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s*```$", "", raw)
+
+    action_match = re.search(
+        r'"action"\s*:\s*"(long|short|skip)"', raw, flags=re.IGNORECASE
+    ) or re.search(r"\b(long|short|skip)\b", raw, flags=re.IGNORECASE)
+    if not action_match:
+        raise RuntimeError(f"Cannot parse action from LLM response:\n{raw[:500]}")
+    action = action_match.group(1).lower()
+
+    confidence_match = re.search(r'"confidence"\s*:\s*(-?\d+)', raw)
+    confidence = int(confidence_match.group(1)) if confidence_match else 0
+    confidence = max(0, min(10, confidence))
+
+    def _unescape_json_str(value: str) -> str:
+        try:
+            return str(json.loads(f'"{value}"'))
+        except Exception:
+            return value
+
+    summary_match = re.search(r'"summary"\s*:\s*"((?:[^"\\]|\\.)*)"', raw, re.DOTALL)
+    if summary_match:
+        summary = _unescape_json_str(summary_match.group(1)).strip()
+    else:
+        # Fallback: use the first non-empty line as summary.
+        lines = [ln.strip(" ,") for ln in raw.splitlines() if ln.strip()]
+        summary = lines[0] if lines else ""
+        summary = summary[:240].strip()
+    if not summary:
+        summary = "LLM response parsed with fallback formatter"
+
+    def _extract_list(field_name: str) -> list[str]:
+        m = re.search(rf'"{field_name}"\s*:\s*\[(.*?)\]', raw, re.DOTALL)
+        if not m:
+            return []
+        body = m.group(1)
+        items = re.findall(r'"((?:[^"\\]|\\.)*)"', body)
+        parsed: list[str] = []
+        for item in items:
+            value = _unescape_json_str(item).strip()
+            if value:
+                parsed.append(value)
+        return parsed
+
+    reasons = _extract_list("reasons")
+    risk_flags = _extract_list("risk_flags")
+
+    return {
+        "action": action,
+        "summary": _unescape_json_str(summary),
+        "confidence": confidence,
+        "reasons": reasons,
+        "risk_flags": risk_flags,
+    }
 
 
 def _validate_input(payload: NewsAgentInput) -> None:
@@ -206,10 +278,10 @@ SYSTEM_PROMPT = """
 class NewsAgent:
     """
     LLM-based news sentiment agent for trade decisions.
-    
+
     Uses news and boosting model predictions to make trading decisions.
     """
-    
+
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -221,7 +293,7 @@ class NewsAgent:
     ):
         """
         Initialize the news agent.
-        
+
         Args:
             api_key: LLM API key (default: from POLZA_API_KEY env var)
             base_url: LLM API base URL
@@ -236,7 +308,7 @@ class NewsAgent:
         self.timeout_sec = timeout_sec
         self.news_days_back = news_days_back
         self.news_limit = news_limit
-    
+
     def _get_api_key(self) -> str:
         """Get API key from constructor or environment."""
         if self.api_key:
@@ -245,7 +317,7 @@ class NewsAgent:
         if not key:
             raise RuntimeError("POLZA_API_KEY (or POLZA_AI_API_KEY) not set")
         return key
-    
+
     def decide(
         self,
         ticker: str,
@@ -257,7 +329,7 @@ class NewsAgent:
     ) -> tuple[NewsAgentDecision, dict[str, Any]]:
         """
         Make a trading decision based on news and model predictions.
-        
+
         Args:
             ticker: Stock ticker
             current_price: Current stock price
@@ -265,7 +337,7 @@ class NewsAgent:
             cash_rub: Available cash in RUB
             open_positions: Number of open positions
             news: News items (fetched if not provided)
-            
+
         Returns:
             Tuple of (NewsAgentDecision, metadata dict)
         """
@@ -276,7 +348,7 @@ class NewsAgent:
                 days_back=self.news_days_back,
                 limit=self.news_limit,
             )
-        
+
         inp = NewsAgentInput(
             ticker=ticker.upper(),
             current_price=current_price,
@@ -286,9 +358,9 @@ class NewsAgent:
             news=news,
         )
         _validate_input(inp)
-        
+
         api_key = self._get_api_key()
-        
+
         req_body = {
             "model": self.model,
             "messages": [
@@ -315,7 +387,7 @@ class NewsAgent:
         }
 
         logger.info(f"Requesting LLM decision for {ticker}")
-        
+
         response = requests.post(
             f"{self.base_url.rstrip('/')}/chat/completions",
             headers={
@@ -329,39 +401,45 @@ class NewsAgent:
         raw = response.json()
 
         content = raw["choices"][0]["message"]["content"]
-        parsed = _extract_json_object_from_text(content)
+        try:
+            parsed = _extract_json_object_from_text(content)
+        except RuntimeError as parse_err:
+            logger.warning(
+                f"Primary JSON parse failed for {ticker}, trying fallback parser: {parse_err}"
+            )
+            parsed = _coerce_decision_payload_from_text(content)
         decision = _validate_decision(parsed)
-        
+
         meta = {
             "model": self.model,
             "usage": raw.get("usage", {}),
             "news_count": len(news),
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
-        
+
         logger.info(
             f"LLM decision for {ticker}: action={decision.action}, "
             f"confidence={decision.confidence}/10"
         )
-        
+
         return decision, meta
-    
+
     def decide_batch(
         self,
         decisions_input: list[dict[str, Any]],
     ) -> dict[str, tuple[NewsAgentDecision, dict[str, Any]]]:
         """
         Make decisions for multiple tickers.
-        
+
         Args:
             decisions_input: List of dicts with keys:
                 ticker, current_price, boosting_proba_up, cash_rub, open_positions
-                
+
         Returns:
             Dict mapping ticker to (decision, metadata)
         """
         results = {}
-        
+
         for inp in decisions_input:
             ticker = inp["ticker"]
             try:
@@ -376,6 +454,5 @@ class NewsAgent:
             except Exception as e:
                 logger.error(f"Failed to get decision for {ticker}: {e}")
                 continue
-        
-        return results
 
+        return results
