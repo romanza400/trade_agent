@@ -2,46 +2,40 @@
 # Stage 1: Build with uv
 FROM python:3.12-slim as builder
 
-# Install uv
+ARG APP_DIR=/app
+WORKDIR ${APP_DIR}
+
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
-WORKDIR /app
+ENV PYTHONOPTIMIZE=1 \
+    PATH="${PATH}:${APP_DIR}/.venv/bin" \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE="copy" \
+    UV_PYTHON_DOWNLOADS=0
 
-# Copy project files
-COPY pyproject.toml uv.lock ./
-COPY packages/ ./packages/
+COPY packages/  ${APP_DIR}/packages/
+COPY config/ ${APP_DIR}/config
+COPY data/artifacts ${APP_DIR}/data/artifacts
+COPY pyproject.toml uv.lock  ${APP_DIR}
 
-# Install dependencies
-RUN uv sync --frozen --no-dev
+RUN uv sync --no-python-downloads --no-cache --frozen --no-dev --no-editable
 
 # Stage 2: Runtime
 FROM python:3.12-slim as runtime
 
-WORKDIR /app
+ARG APP_DIR=/app
+WORKDIR ${APP_DIR}
 
-# Copy virtual environment from builder
-COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder $APP_DIR/.venv $APP_DIR/.venv
 
-# Copy application code
 COPY main.py ./
-COPY config/ ./config/
-COPY packages/ ./packages/
+COPY packages/  ${APP_DIR}/packages/
+COPY config/ ${APP_DIR}/config
+COPY data/artifacts ${APP_DIR}/data/artifacts
 
-# Create data directory
-RUN mkdir -p /app/data
-
-# Set environment
-ENV PATH="/app/.venv/bin:$PATH"
+ENV VIRTUAL_ENV="${APP_DIR}/.venv"
+ENV PATH="${APP_DIR}/.venv/bin:${PATH}"
 ENV PYTHONUNBUFFERED=1
-ENV CONFIG_PATH=/app/config/settings.yaml
+ENV CONFIG_PATH=${APP_DIR}/config/settings.yaml
 
-# Volume for persistent storage
-VOLUME ["/app/data"]
-
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import httpx; httpx.get('https://iss.moex.com/iss')" || exit 1
-
-# Run the bot
 CMD ["python", "main.py"]
-

@@ -22,6 +22,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
+from dotenv import load_dotenv
+
 LOG_SEPARATOR = "=" * 60
 # Configure logging first
 def setup_logging(json_logs: bool = True, log_level: str = "INFO") -> None:
@@ -30,7 +32,7 @@ def setup_logging(json_logs: bool = True, log_level: str = "INFO") -> None:
     class JsonFormatter(logging.Formatter):
         def format(self, record):
             log_obj = {
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
                 "level": record.levelname,
                 "logger": record.name,
                 "message": record.getMessage(),
@@ -496,6 +498,7 @@ class TradingBot:
 
 async def main() -> None:
     import os
+    load_dotenv(dotenv_path="config/.env")
     config_path = Path(os.getenv("CONFIG_PATH", "config/settings.yaml"))
     settings = get_settings(config_path)
     setup_logging(json_logs=settings.json_logs, log_level=settings.log_level)
