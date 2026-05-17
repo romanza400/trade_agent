@@ -1,0 +1,289 @@
+"""MOEX ISS API client for fetching market data."""
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Optional
+
+import httpx
+import pandas as pd
+
+from moex_core import OHLCV, Settings, get_settings
+
+logger = logging.getLogger(__name__)
+
+
+class MoexISSClient:
+    """Client for MOEX ISS (Information & Statistical Server) API."""
+
+    BOARD = "TQBR"  # Main board for shares
+    ENGINE = "stock"
+    MARKET = "shares"
+
+    def __init__(self, settings: Optional[Settings] = None):
+        self.settings = settings or get_settings()
+        self.base_url = self.settings.data.moex_base_url
+        self._rate_limit = self.settings.data.api_rate_limit_per_second
+        self._last_request_time: Optional[float] = None
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        """Get or create HTTP client."""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=30.0,
+                headers={"User-Agent": "MOEX-Trading-Bot/1.0"}
+            )
+        return self._client
+
+    async def _rate_limit_wait(self) -> None:
+        """Enforce rate limiting."""
+        if self._last_request_time is not None:
+            elapsed = asyncio.get_event_loop().time() - self._last_request_time
+            wait_time = (1.0 / self._rate_limit) - elapsed
+            if wait_time > 0:
+                await asyncio.sleep(wait_time)
+        self._last_request_time = asyncio.get_event_loop().time()
+
+    async def _request(self, url: str, params: Optional[dict] = None) -> dict:
+        """Make a rate-limited request to MOEX API."""
+        await self._rate_limit_wait()
+        client = await self._get_client()
+
+        params = params or {}
+        params["iss.meta"] = "off"
+        params["iss.json"] = "extended"
+
+        try:
+            response = await client.get(url, params=params)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPError as e:
+            logger.error(f"MOEX API request failed: {e}")
+            raise
+
+    async def get_candles(
+            self,
+            ticker: str,
+            interval: int = 60,  # 60 = 1 hour
+            start_date: Optional[datetime] = None,
+            end_date: Optional[datetime] = None,
+    ) -> list[OHLCV]:
+        """
+        Fetch OHLCV candles for a ticker.
+
+        Args:
+            ticker: Stock ticker symbol
+            interval: Candle interval in minutes (1, 10, 60, 24*60 for daily)
+            start_date: Start of date range
+            end_date: End of date range
+
+        Returns:
+            List of OHLCV records
+        """
+        url = (
+            f"{self.base_url}/engines/{self.ENGINE}/markets/{self.MARKET}"
+            f"/boards/{self.BOARD}/securities/{ticker}/candles.json"
+        )
+        params = {"interval": interval}
+        if start_date:
+            params["from"] = start_date.strftime("%Y-%m-%d")
+        if end_date:
+            params["till"] = end_date.strftime("%Y-%m-%d")
+        candles: list[OHLCV] = []
+        start = 0
+        while True:
+            params["start"] = start
+            data = await self._request(url, params)
+            # Parse response - ISS returns data in a specific format
+            candle_data = self._parse_candles_response(data, ticker)
+            if not candle_data:
+                break
+            candles.extend(candle_data)
+            # Check if we need to paginate
+            if len(candle_data) < 500:  # Default page size
+                break
+            start += len(candle_data)
+        logger.info(f"Fetched {len(candles)} candles for {ticker}")
+        return candles
+
+    def _parse_candles_response(self, data: dict, ticker: str) -> list[OHLCV]:
+        """Parse MOEX candles API response."""
+        candles = []
+        # ISS extended JSON format has array structure
+        if not isinstance(data, list) or len(data) < 2:
+            return candles
+        # Find the candles data block
+        candles_block = None
+        for block in data:
+            if isinstance(block, dict) and "candles" in block:
+                candles_block = block["candles"]
+                break
+        if not candles_block or not isinstance(candles_block, list):
+            return candles
+        for row in candles_block:
+            if not isinstance(row, dict):
+                continue
+            try:
+                begin = row.get("begin")
+                if not begin:
+                    continue
+
+                candles.append(
+                    OHLCV(
+                        ticker=ticker,
+                        timestamp=datetime.fromisoformat(str(begin)),
+                        open=Decimal(str(row["open"])),
+                        high=Decimal(str(row["high"])),
+                        low=Decimal(str(row["low"])),
+                        close=Decimal(str(row["close"])),
+                        volume=int(row["volume"]),
+                        value=Decimal(str(row["value"])) if row.get("value") is not None else None,
+                    )
+                )
+            except (KeyError, TypeError, ValueError) as e:
+                logger.warning(f"Failed to parse candle row: {e}")
+                continue
+        return candles
+        # columns = candles_block.get("columns", [])
+        # data_rows = candles_block.get("data", [])
+        #
+        # # Map column names to indices
+        # col_map = {col: idx for idx, col in enumerate(columns)}
+        #
+        # for row in data_rows:
+        #     try:
+        #         candles.append(OHLCV(
+        #             ticker=ticker,
+        #             timestamp=datetime.fromisoformat(row[col_map.get("begin", 0)]),
+        #             open=Decimal(str(row[col_map.get("open", 1)])),
+        #             high=Decimal(str(row[col_map.get("high", 2)])),
+        #             low=Decimal(str(row[col_map.get("low", 3)])),
+        #             close=Decimal(str(row[col_map.get("close", 4)])),
+        #             volume=int(row[col_map.get("volume", 5)]),
+        #             value=Decimal(str(row[col_map.get("value", 6)])) if col_map.get("value") else None,
+        #         ))
+        #     except (KeyError, IndexError, ValueError) as e:
+        #         logger.warning(f"Failed to parse candle row: {e}")
+        #         continue
+
+        # return candles
+
+    async def get_current_price(self, ticker: str) -> Optional[Decimal]:
+        """Get the current/last price for a ticker."""
+        url = (
+            f"{self.base_url}/engines/{self.ENGINE}/markets/{self.MARKET}"
+            f"/boards/{self.BOARD}/securities/{ticker}.json"
+        )
+
+        params = {"iss.only": "marketdata", "marketdata.columns": "LAST,SECID"}
+
+        try:
+            data = await self._request(url, params)
+
+            # Parse marketdata
+            if isinstance(data, list):
+                for block in data:
+                    if isinstance(block, dict) and "marketdata" in block:
+                        md = block["marketdata"]
+                        if md.get("data") and len(md["data"]) > 0:
+                            last_price = md["data"][0][0]
+                            if last_price is not None:
+                                return Decimal(str(last_price))
+
+            return None
+        except Exception as e:
+            logger.error(f"Failed to get current price for {ticker}: {e}")
+            return None
+
+    async def get_current_prices(self, tickers: list[str]) -> dict[str, Decimal]:
+        """Get current prices for multiple tickers."""
+        prices = {}
+        for ticker in tickers:
+            price = await self.get_current_price(ticker)
+            if price is not None:
+                prices[ticker] = price
+        return prices
+
+    async def get_security_info(self, ticker: str) -> Optional[dict]:
+        """Get security information including lot size."""
+        url = (
+            f"{self.base_url}/engines/{self.ENGINE}/markets/{self.MARKET}"
+            f"/boards/{self.BOARD}/securities/{ticker}.json"
+        )
+
+        params = {"iss.only": "securities", "securities.columns": "SECID,LOTSIZE,SECNAME"}
+
+        try:
+            data = await self._request(url, params)
+
+            if isinstance(data, list):
+                for block in data:
+                    if isinstance(block, dict) and "securities" in block:
+                        sec = block["securities"]
+                        if sec.get("data") and len(sec["data"]) > 0:
+                            row = sec["data"][0]
+                            columns = sec.get("columns", ["SECID", "LOTSIZE", "SECNAME"])
+                            col_map = {col: idx for idx, col in enumerate(columns)}
+                            return {
+                                "ticker": row[col_map.get("SECID", 0)],
+                                "lot_size": row[col_map.get("LOTSIZE", 1)],
+                                "name": row[col_map.get("SECNAME", 2)],
+                            }
+            return None
+        except Exception as e:
+            logger.error(f"Failed to get security info for {ticker}: {e}")
+            return None
+
+    async def get_historical_data(
+            self,
+            ticker: str,
+            days: int = 60,
+            interval: int = 60,
+    ) -> pd.DataFrame:
+        """
+        Get historical OHLCV data as a pandas DataFrame.
+
+        Args:
+            ticker: Stock ticker
+            days: Number of days of history
+            interval: Candle interval in minutes
+
+        Returns:
+            DataFrame with OHLCV data
+        """
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=days)
+        candles = await self.get_candles(ticker, interval, start_date, end_date)
+        if not candles:
+            return pd.DataFrame()
+        df = pd.DataFrame([c.model_dump() for c in candles])
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        df = df.set_index("timestamp").sort_index()
+        # Convert Decimal columns to float for pandas-ta compatibility
+        for col in ["open", "high", "low", "close", "value"]:
+            if col in df.columns:
+                df[col] = df[col].astype(float)
+        return df
+
+    async def is_trading_session(self) -> bool:
+        """Check if the exchange is currently in a trading session."""
+        # TODO Simplified check (taken from Q&A), do we need it at all? Query MOEX API for session state?
+        now = datetime.now()
+        weekday = now.weekday()
+        schedule = self.settings.schedule
+        if weekday < 5:  # Weekday
+            start = datetime.strptime(schedule.weekday_start, "%H:%M").time()
+            end = datetime.strptime(schedule.weekday_end, "%H:%M").time()
+        else:  # Weekend
+            start = datetime.strptime(schedule.weekend_start, "%H:%M").time()
+            end = datetime.strptime(schedule.weekend_end, "%H:%M").time()
+        current_time = now.time()
+        return start <= current_time <= end
+
+    async def close(self) -> None:
+        """Close the HTTP client."""
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
