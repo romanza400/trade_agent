@@ -304,6 +304,72 @@ class MoexISSClient:
         current_time = now.time()
         return start <= current_time <= end
 
+    async def get_imoex_market_context(self) -> dict:
+        """
+        Get concise IMOEX context for LLM prompts.
+
+        Returns:
+            Dict with latest index value and weekly delta metrics.
+        """
+        url = (
+            f"{self.base_url}/engines/stock/markets/index/boards/SNDX/"
+            "securities/IMOEX/candles.json"
+        )
+        now = datetime.now()
+        start_date = now - timedelta(days=21)  # keep buffer for non-trading days
+        params = {
+            "interval": 24,  # daily candles
+            "from": start_date.strftime("%Y-%m-%d"),
+            "till": now.strftime("%Y-%m-%d"),
+        }
+
+        try:
+            data = await self._request(url, params)
+            rows = self._extract_rows(data, "candles")
+            parsed: list[tuple[datetime, Decimal]] = []
+            for row in rows:
+                begin_raw = row.get("begin") or row.get("BEGIN")
+                close_raw = row.get("close") or row.get("CLOSE")
+                if begin_raw is None or close_raw is None:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(begin_raw))
+                    close = Decimal(str(close_raw))
+                    parsed.append((dt, close))
+                except Exception:
+                    continue
+
+            if not parsed:
+                return {}
+
+            parsed.sort(key=lambda x: x[0])
+            last_dt, last_close = parsed[-1]
+            target_dt = last_dt - timedelta(days=7)
+
+            week_ref_dt, week_ref_close = parsed[0]
+            for dt, close in reversed(parsed):
+                if dt <= target_dt:
+                    week_ref_dt, week_ref_close = dt, close
+                    break
+
+            delta_abs = last_close - week_ref_close
+            delta_pct = (
+                (delta_abs / week_ref_close) * Decimal("100")
+                if week_ref_close != 0
+                else Decimal("0")
+            )
+
+            return {
+                "imoex_last": float(last_close),
+                "imoex_last_date": last_dt.date().isoformat(),
+                "imoex_week_ref_date": week_ref_dt.date().isoformat(),
+                "imoex_week_delta_abs": float(delta_abs),
+                "imoex_week_delta_pct": float(delta_pct),
+            }
+        except Exception as e:
+            logger.warning(f"Failed to fetch IMOEX market context: {e}")
+            return {}
+
     async def close(self) -> None:
         """Close the HTTP client."""
         if self._client is not None:

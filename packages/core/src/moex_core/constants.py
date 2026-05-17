@@ -20,24 +20,24 @@ class Sector(str, Enum):
 ALLOWED_TICKERS: list[str] = [
     "LKOH",   # Lukoil - Energy
     "SBER",   # Sberbank - Financials
-    # "ROSN",   # Rosneft - Energy
-    # "GAZP",   # Gazprom - Energy
-    # "VTBR",   # VTB Bank - Financials
-    # "YDEX",   # Yandex - Tech
-    # "PLZL",   # Polyus Gold - Metals/Mining
-    # "T",      # T-Bank (Tinkoff) - Financials
-    # "NVTK",   # Novatek - Energy
-    # "X5",     # X5 Retail Group - Retail
-    # "GMKN",   # Nornickel - Metals/Mining
-    # "MGNT",   # Magnit - Retail
-    # "ALRS",   # Alrosa - Metals/Mining
-    # "AFLT",   # Aeroflot - Transport
-    # "CHMF",   # Severstal - Metals/Mining
-    # "NLMK",   # NLMK - Metals/Mining
-    # "MOEX",   # Moscow Exchange - Exchange
-    # "SNGSP",  # Surgutneftegaz Pref - Energy
-    # "MTSS",   # MTS - Telecom
-    # "PIKK",   # PIK Group - Real Estate
+    "ROSN",   # Rosneft - Energy
+    "GAZP",   # Gazprom - Energy
+    "VTBR",   # VTB Bank - Financials
+    "YDEX",   # Yandex - Tech
+    "PLZL",   # Polyus Gold - Metals/Mining
+    "T",      # T-Bank (Tinkoff) - Financials
+    "NVTK",   # Novatek - Energy
+    "X5",     # X5 Retail Group - Retail
+    "GMKN",   # Nornickel - Metals/Mining
+    "MGNT",   # Magnit - Retail
+    "ALRS",   # Alrosa - Metals/Mining
+    "AFLT",   # Aeroflot - Transport
+    "CHMF",   # Severstal - Metals/Mining
+    "NLMK",   # NLMK - Metals/Mining
+    "MOEX",   # Moscow Exchange - Exchange
+    "SNGSP",  # Surgutneftegaz Pref - Energy
+    "MTSS",   # MTS - Telecom
+    "PIKK",   # PIK Group - Real Estate
 ]
 
 # Sector mapping for each ticker

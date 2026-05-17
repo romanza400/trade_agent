@@ -116,9 +116,10 @@ class Position(BaseModel):
     
     @property
     def unrealized_pnl_pct(self) -> float:
-        if self.cost_basis == 0:
+        basis_abs = abs(self.cost_basis)
+        if basis_abs == 0:
             return 0.0
-        return float((self.market_value - self.cost_basis) / self.cost_basis * 100)
+        return float((self.market_value - self.cost_basis) / basis_abs * 100)
 
 
 class Trade(BaseModel):
@@ -165,7 +166,10 @@ class PortfolioState(BaseModel):
         for pos in self.positions:
             sector = TICKER_SECTORS.get(pos.ticker)
             if sector:
-                sector_values[sector] = sector_values.get(sector, Decimal("0")) + pos.market_value
+                # Use absolute exposure so shorts count toward concentration limits.
+                sector_values[sector] = (
+                    sector_values.get(sector, Decimal("0")) + abs(pos.market_value)
+                )
         return sector_values
 
 

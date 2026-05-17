@@ -20,6 +20,17 @@ import requests
 logger = logging.getLogger(__name__)
 
 
+def _log_parsed_news(item: NewsItem) -> None:  #NEWS CHECK
+    logger.info(  #NEWS CHECK
+        "[NEWS CHECK] parsed source=%s published_at=%s title=%s url=%s",  #NEWS CHECK
+        item.source,  #NEWS CHECK
+        item.published_at,  #NEWS CHECK
+        item.title,  #NEWS CHECK
+        item.url or "-",  #NEWS CHECK
+    )  #NEWS CHECK
+    logger.info("[NEWS CHECK] body_full=%s", item.body or "-")  #NEWS CHECK
+
+
 @dataclass
 class NewsItem:
     """A single news item."""
@@ -98,6 +109,7 @@ def _parse_rss_items(xml_text: str, source: str, days_back: int) -> list[NewsIte
                 url=url,
             )
         )
+        _log_parsed_news(out[-1])  #NEWS CHECK
     return out
 
 
@@ -128,6 +140,7 @@ def _dedup_news(items: list[NewsItem], limit: int) -> list[NewsItem]:
 def fetch_ticker_news(
     ticker: str, 
     days_back: int = 14, 
+    tv_days_back: Optional[int] = None,
     limit: int = 30,
     timeout: int = 20,
 ) -> list[NewsItem]:
@@ -141,7 +154,8 @@ def fetch_ticker_news(
     
     Args:
         ticker: Stock ticker symbol
-        days_back: How many days of news to fetch
+        days_back: How many days of RSS news to fetch
+        tv_days_back: Optional dedicated window for TradingView headlines
         limit: Maximum number of news items to return
         timeout: Request timeout in seconds
         
@@ -166,7 +180,8 @@ def fetch_ticker_news(
         )
         resp.raise_for_status()
         payload = resp.json()
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
+        tv_window_days = tv_days_back if tv_days_back is not None else days_back
+        cutoff = datetime.now(timezone.utc) - timedelta(days=tv_window_days)
         
         for item in payload.get("items", []):
             title = str(item.get("title") or "").strip()
@@ -189,7 +204,11 @@ def fetch_ticker_news(
                     url=story_url,
                 )
             )
-        logger.debug(f"Fetched {len(collected)} items from TradingView for {ticker}")
+            _log_parsed_news(collected[-1])  #NEWS CHECK
+        logger.debug(
+            f"Fetched {len(collected)} items from TradingView for {ticker} "
+            f"(window={tv_window_days}d)"
+        )
     except Exception as e:
         logger.warning(f"Failed to fetch TradingView news for {ticker}: {e}")
 

@@ -33,6 +33,7 @@ class NewsAgentInput:
     boosting_proba_up: float  # Probability from ML model
     cash_rub: float
     open_positions: int
+    market_context: dict[str, Any] = field(default_factory=dict)
     news: list[NewsItem] = field(default_factory=list)
 
 
@@ -239,6 +240,7 @@ def _decision_prompt_payload(inp: NewsAgentInput) -> dict[str, Any]:
         "boosting_proba_up": inp.boosting_proba_up,
         "cash_rub": inp.cash_rub,
         "open_positions": inp.open_positions,
+        "market_context": inp.market_context,
         "news": [
             {
                 "title": item.title,
@@ -289,6 +291,7 @@ class NewsAgent:
         model: str = "deepseek/deepseek-v4-pro",
         timeout_sec: int = 90,
         news_days_back: int = 14,
+        tv_news_days_back: int = 45,
         news_limit: int = 30,
     ):
         """
@@ -300,6 +303,7 @@ class NewsAgent:
             model: Model identifier
             timeout_sec: Request timeout
             news_days_back: How many days of news to fetch
+            tv_news_days_back: Dedicated TradingView lookback window
             news_limit: Maximum news items per ticker
         """
         self.api_key = api_key
@@ -307,6 +311,7 @@ class NewsAgent:
         self.model = model
         self.timeout_sec = timeout_sec
         self.news_days_back = news_days_back
+        self.tv_news_days_back = tv_news_days_back
         self.news_limit = news_limit
 
     def _get_api_key(self) -> str:
@@ -325,6 +330,7 @@ class NewsAgent:
         boosting_proba_up: float,
         cash_rub: float,
         open_positions: int,
+        market_context: Optional[dict[str, Any]] = None,
         news: Optional[list[NewsItem]] = None,
     ) -> tuple[NewsAgentDecision, dict[str, Any]]:
         """
@@ -336,6 +342,7 @@ class NewsAgent:
             boosting_proba_up: Probability from boosting model
             cash_rub: Available cash in RUB
             open_positions: Number of open positions
+            market_context: Extra market context (e.g., IMOEX deltas)
             news: News items (fetched if not provided)
 
         Returns:
@@ -346,6 +353,7 @@ class NewsAgent:
             news = fetch_ticker_news(
                 ticker=ticker,
                 days_back=self.news_days_back,
+                tv_days_back=self.tv_news_days_back,
                 limit=self.news_limit,
             )
 
@@ -355,11 +363,18 @@ class NewsAgent:
             boosting_proba_up=boosting_proba_up,
             cash_rub=cash_rub,
             open_positions=open_positions,
+            market_context=market_context or {},
             news=news,
         )
         _validate_input(inp)
 
         api_key = self._get_api_key()
+        prompt_payload = _decision_prompt_payload(inp)  #NEWS CHECK
+        logger.info(  #NEWS CHECK
+            "[NEWS CHECK] llm_input_payload ticker=%s\n%s",  #NEWS CHECK
+            inp.ticker,  #NEWS CHECK
+            json.dumps(prompt_payload, ensure_ascii=False, indent=2),  #NEWS CHECK
+        )  #NEWS CHECK
 
         req_body = {
             "model": self.model,
@@ -369,7 +384,7 @@ class NewsAgent:
                     "role": "user",
                     "content": (
                         "Входные данные:\n"
-                        f"{json.dumps(_decision_prompt_payload(inp), ensure_ascii=False, indent=2)}\n\n"
+                        f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n\n"  #NEWS CHECK
                         "Верни строго JSON:\n"
                         "{\n"
                         '  "action": "long|short|skip",\n'

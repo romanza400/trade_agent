@@ -88,9 +88,9 @@ class RiskManager:
         """
         ticker = decision.ticker
         
-        # Only validate BUY decisions for new positions
-        if decision.action != DecisionAction.BUY:
-            return RiskValidationResult(approved=True, reason="Not a BUY decision")
+        # Validate only actionable entries (BUY/SELL). HOLD is non-actionable.
+        if decision.action not in {DecisionAction.BUY, DecisionAction.SELL}:
+            return RiskValidationResult(approved=True, reason="Non-actionable decision")
         
         # Check if we already have a position
         existing = next((p for p in portfolio.positions if p.ticker == ticker), None)
@@ -99,6 +99,17 @@ class RiskManager:
                 approved=False,
                 reason=f"Already holding position in {ticker}"
             )
+
+        # Limit number of simultaneously open short positions.
+        if decision.action == DecisionAction.SELL:
+            open_shorts = sum(1 for p in portfolio.positions if p.shares < 0)
+            if open_shorts >= self.settings.risk.max_open_shorts:
+                return RiskValidationResult(
+                    approved=False,
+                    reason=(
+                        f"Max open shorts ({self.settings.risk.max_open_shorts}) reached"
+                    ),
+                )
         
         # Check max positions
         if len(portfolio.positions) >= self.settings.trading.max_positions:
@@ -114,9 +125,9 @@ class RiskManager:
                 reason=f"Portfolio drawdown ({portfolio.drawdown_pct:.1f}%) exceeds max ({self.settings.risk.max_drawdown_pct}%)"
             )
         
-        # Check available cash
+        # Check available cash for long entries.
         position_size = self.settings.trading.position_size
-        if portfolio.cash < position_size:
+        if decision.action == DecisionAction.BUY and portfolio.cash < position_size:
             return RiskValidationResult(
                 approved=False,
                 reason=f"Insufficient cash ({portfolio.cash} < {position_size})"
@@ -153,7 +164,10 @@ class RiskManager:
         
         actual_size = Decimal(shares) * current_price
         
-        logger.info(f"Trade validated for {ticker}: {shares} shares at {current_price}")
+        logger.info(
+            f"Trade validated for {ticker}: action={decision.action.value}, "
+            f"{shares} shares at {current_price}"
+        )
         
         return RiskValidationResult(
             approved=True,
@@ -227,25 +241,43 @@ class RiskManager:
             # Update position with current price
             pos.current_price = current_price
             
-            # Check stop-loss
-            if current_price <= pos.stop_loss_price:
-                pct_loss = (pos.entry_price - current_price) / pos.entry_price * 100
-                exits.append(ExitSignal(
-                    ticker=ticker,
-                    reason=f"Stop-loss triggered at {current_price} ({pct_loss:.1f}% loss)",
-                    exit_type="stop-loss"
-                ))
-                continue
-            
-            # Check take-profit
-            if current_price >= pos.take_profit_price:
-                pct_gain = (current_price - pos.entry_price) / pos.entry_price * 100
-                exits.append(ExitSignal(
-                    ticker=ticker,
-                    reason=f"Take-profit triggered at {current_price} ({pct_gain:.1f}% gain)",
-                    exit_type="take-profit"
-                ))
-                continue
+            is_short = pos.shares < 0
+
+            # Check stop-loss / take-profit with direction-aware thresholds.
+            if not is_short:
+                if current_price <= pos.stop_loss_price:
+                    pct_loss = (pos.entry_price - current_price) / pos.entry_price * 100
+                    exits.append(ExitSignal(
+                        ticker=ticker,
+                        reason=f"Stop-loss triggered at {current_price} ({pct_loss:.1f}% loss)",
+                        exit_type="stop-loss"
+                    ))
+                    continue
+                if current_price >= pos.take_profit_price:
+                    pct_gain = (current_price - pos.entry_price) / pos.entry_price * 100
+                    exits.append(ExitSignal(
+                        ticker=ticker,
+                        reason=f"Take-profit triggered at {current_price} ({pct_gain:.1f}% gain)",
+                        exit_type="take-profit"
+                    ))
+                    continue
+            else:
+                if current_price >= pos.stop_loss_price:
+                    pct_loss = (current_price - pos.entry_price) / pos.entry_price * 100
+                    exits.append(ExitSignal(
+                        ticker=ticker,
+                        reason=f"Short stop-loss triggered at {current_price} ({pct_loss:.1f}% adverse move)",
+                        exit_type="stop-loss"
+                    ))
+                    continue
+                if current_price <= pos.take_profit_price:
+                    pct_gain = (pos.entry_price - current_price) / pos.entry_price * 100
+                    exits.append(ExitSignal(
+                        ticker=ticker,
+                        reason=f"Short take-profit triggered at {current_price} ({pct_gain:.1f}% favorable move)",
+                        exit_type="take-profit"
+                    ))
+                    continue
             
             # Check time-based exit
             hours = position_hours.get(ticker, 0)
@@ -270,6 +302,7 @@ class RiskManager:
     def calculate_position_limits(
         self,
         entry_price: Decimal,
+        is_short: bool = False,
     ) -> tuple[Decimal, Decimal]:
         """
         Calculate stop-loss and take-profit prices.
@@ -280,8 +313,12 @@ class RiskManager:
         stop_loss_pct = Decimal(str(self.settings.trading.stop_loss_pct / 100))
         take_profit_pct = Decimal(str(self.settings.trading.take_profit_pct / 100))
         
-        stop_loss = entry_price * (1 - stop_loss_pct)
-        take_profit = entry_price * (1 + take_profit_pct)
+        if not is_short:
+            stop_loss = entry_price * (1 - stop_loss_pct)
+            take_profit = entry_price * (1 + take_profit_pct)
+        else:
+            stop_loss = entry_price * (1 + stop_loss_pct)
+            take_profit = entry_price * (1 - take_profit_pct)
         
         return stop_loss, take_profit
     
