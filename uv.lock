@@ -271,6 +271,7 @@ name = "moex-execution"
 version = "0.1.0"
 source = { editable = "packages/execution" }
 dependencies = [
+    { name = "httpx" },
     { name = "moex-core" },
     { name = "moex-data" },
     { name = "moex-risk" },
@@ -278,6 +279,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.24" },
     { name = "moex-core", editable = "packages/core" },
     { name = "moex-data", editable = "packages/data" },
     { name = "moex-risk", editable = "packages/risk" },
