@@ -32,8 +32,7 @@ class MoexISSClient:
         """Get or create HTTP client."""
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                timeout=30.0,
-                headers={"User-Agent": "MOEX-Trading-Bot/1.0"}
+                timeout=30.0, headers={"User-Agent": "MOEX-Trading-Bot/1.0"}
             )
         return self._client
 
@@ -63,12 +62,41 @@ class MoexISSClient:
             logger.error(f"MOEX API request failed: {e}")
             raise
 
+    def _extract_rows(self, data: object, block_name: str) -> list[dict]:
+        """Extract rows for a block from MOEX extended JSON response."""
+        if not isinstance(data, list):
+            return []
+
+        for block in data:
+            if not isinstance(block, dict) or block_name not in block:
+                continue
+
+            payload = block[block_name]
+            # With iss.json=extended, payload is usually list[dict].
+            if isinstance(payload, list):
+                return [row for row in payload if isinstance(row, dict)]
+
+            # Keep compatibility with non-extended tabular format.
+            if isinstance(payload, dict):
+                rows = payload.get("data")
+                cols = payload.get("columns", [])
+                if isinstance(rows, list) and rows and isinstance(cols, list) and cols:
+                    parsed: list[dict] = []
+                    for row in rows:
+                        if isinstance(row, (list, tuple)):
+                            parsed.append(
+                                {str(col): row[i] if i < len(row) else None for i, col in enumerate(cols)}
+                            )
+                    return parsed
+
+        return []
+
     async def get_candles(
-            self,
-            ticker: str,
-            interval: int = 60,  # 60 = 1 hour
-            start_date: Optional[datetime] = None,
-            end_date: Optional[datetime] = None,
+        self,
+        ticker: str,
+        interval: int = 60,  # 60 = 1 hour
+        start_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
     ) -> list[OHLCV]:
         """
         Fetch OHLCV candles for a ticker.
@@ -139,7 +167,9 @@ class MoexISSClient:
                         low=Decimal(str(row["low"])),
                         close=Decimal(str(row["close"])),
                         volume=int(row["volume"]),
-                        value=Decimal(str(row["value"])) if row.get("value") is not None else None,
+                        value=Decimal(str(row["value"]))
+                        if row.get("value") is not None
+                        else None,
                     )
                 )
             except (KeyError, TypeError, ValueError) as e:
@@ -181,16 +211,11 @@ class MoexISSClient:
 
         try:
             data = await self._request(url, params)
-
-            # Parse marketdata
-            if isinstance(data, list):
-                for block in data:
-                    if isinstance(block, dict) and "marketdata" in block:
-                        md = block["marketdata"]
-                        if md.get("data") and len(md["data"]) > 0:
-                            last_price = md["data"][0][0]
-                            if last_price is not None:
-                                return Decimal(str(last_price))
+            market_rows = self._extract_rows(data, "marketdata")
+            if market_rows:
+                last_price = market_rows[0].get("LAST")
+                if last_price is not None:
+                    return Decimal(str(last_price))
 
             return None
         except Exception as e:
@@ -213,34 +238,31 @@ class MoexISSClient:
             f"/boards/{self.BOARD}/securities/{ticker}.json"
         )
 
-        params = {"iss.only": "securities", "securities.columns": "SECID,LOTSIZE,SECNAME"}
+        params = {
+            "iss.only": "securities",
+            "securities.columns": "SECID,LOTSIZE,SECNAME",
+        }
 
         try:
             data = await self._request(url, params)
-
-            if isinstance(data, list):
-                for block in data:
-                    if isinstance(block, dict) and "securities" in block:
-                        sec = block["securities"]
-                        if sec.get("data") and len(sec["data"]) > 0:
-                            row = sec["data"][0]
-                            columns = sec.get("columns", ["SECID", "LOTSIZE", "SECNAME"])
-                            col_map = {col: idx for idx, col in enumerate(columns)}
-                            return {
-                                "ticker": row[col_map.get("SECID", 0)],
-                                "lot_size": row[col_map.get("LOTSIZE", 1)],
-                                "name": row[col_map.get("SECNAME", 2)],
-                            }
+            sec_rows = self._extract_rows(data, "securities")
+            if sec_rows:
+                row = sec_rows[0]
+                return {
+                    "ticker": row.get("SECID", ticker),
+                    "lot_size": row.get("LOTSIZE", 1),
+                    "name": row.get("SECNAME"),
+                }
             return None
         except Exception as e:
             logger.error(f"Failed to get security info for {ticker}: {e}")
             return None
 
     async def get_historical_data(
-            self,
-            ticker: str,
-            days: int = 60,
-            interval: int = 60,
+        self,
+        ticker: str,
+        days: int = 60,
+        interval: int = 60,
     ) -> pd.DataFrame:
         """
         Get historical OHLCV data as a pandas DataFrame.
@@ -281,6 +303,72 @@ class MoexISSClient:
             end = datetime.strptime(schedule.weekend_end, "%H:%M").time()
         current_time = now.time()
         return start <= current_time <= end
+
+    async def get_imoex_market_context(self) -> dict:
+        """
+        Get concise IMOEX context for LLM prompts.
+
+        Returns:
+            Dict with latest index value and weekly delta metrics.
+        """
+        url = (
+            f"{self.base_url}/engines/stock/markets/index/boards/SNDX/"
+            "securities/IMOEX/candles.json"
+        )
+        now = datetime.now()
+        start_date = now - timedelta(days=21)  # keep buffer for non-trading days
+        params = {
+            "interval": 24,  # daily candles
+            "from": start_date.strftime("%Y-%m-%d"),
+            "till": now.strftime("%Y-%m-%d"),
+        }
+
+        try:
+            data = await self._request(url, params)
+            rows = self._extract_rows(data, "candles")
+            parsed: list[tuple[datetime, Decimal]] = []
+            for row in rows:
+                begin_raw = row.get("begin") or row.get("BEGIN")
+                close_raw = row.get("close") or row.get("CLOSE")
+                if begin_raw is None or close_raw is None:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(begin_raw))
+                    close = Decimal(str(close_raw))
+                    parsed.append((dt, close))
+                except Exception:
+                    continue
+
+            if not parsed:
+                return {}
+
+            parsed.sort(key=lambda x: x[0])
+            last_dt, last_close = parsed[-1]
+            target_dt = last_dt - timedelta(days=7)
+
+            week_ref_dt, week_ref_close = parsed[0]
+            for dt, close in reversed(parsed):
+                if dt <= target_dt:
+                    week_ref_dt, week_ref_close = dt, close
+                    break
+
+            delta_abs = last_close - week_ref_close
+            delta_pct = (
+                (delta_abs / week_ref_close) * Decimal("100")
+                if week_ref_close != 0
+                else Decimal("0")
+            )
+
+            return {
+                "imoex_last": float(last_close),
+                "imoex_last_date": last_dt.date().isoformat(),
+                "imoex_week_ref_date": week_ref_dt.date().isoformat(),
+                "imoex_week_delta_abs": float(delta_abs),
+                "imoex_week_delta_pct": float(delta_pct),
+            }
+        except Exception as e:
+            logger.warning(f"Failed to fetch IMOEX market context: {e}")
+            return {}
 
     async def close(self) -> None:
         """Close the HTTP client."""

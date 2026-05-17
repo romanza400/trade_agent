@@ -170,6 +170,124 @@ class ExecutionAgent:
 
         return trade
 
+    async def execute_short(
+        self,
+        decision: TradeDecision,
+        portfolio: PortfolioState,
+    ) -> Optional[Trade]:
+        """
+        Execute a SELL order to open a short position.
+        """
+        ticker = decision.ticker
+        if decision.action != DecisionAction.SELL:
+            logger.warning(f"execute_short called with non-SELL decision for {ticker}")
+            return None
+        if decision.shares is None or decision.shares <= 0:
+            logger.error(f"Invalid shares for short {ticker}: {decision.shares}")
+            return None
+        shares = decision.shares
+
+        if not await self._broker.is_market_open():
+            logger.warning(f"Market is closed, cannot execute short for {ticker}")
+            return None
+
+        logger.info(f"Placing SHORT SELL order: {ticker} x{shares}")
+        result = await self._broker.place_market_order(
+            ticker=ticker,
+            side=OrderSide.SELL,
+            shares=shares,
+        )
+        if not result.is_filled:
+            logger.error(
+                f"SHORT SELL failed for {ticker}: {result.status.value} - {result.message}"
+            )
+            return None
+
+        trade = Trade(
+            ticker=ticker,
+            action=DecisionAction.SELL,
+            shares=result.filled_shares,
+            price=result.average_price,
+            timestamp=result.timestamp,
+            status=TradeStatus.OPEN,
+            commission=result.commission,
+            order_id=result.order_id,
+        )
+        trade.id = self.db.save_trade(trade)
+        logger.info(
+            f"EXECUTED SHORT SELL: {ticker} x{result.filled_shares} @ {result.average_price} "
+            f"(value: {result.total_value}, commission: {result.commission}, "
+            f"order_id: {result.order_id})"
+        )
+        return trade
+
+    async def close_position(
+        self,
+        position: Position,
+        portfolio: PortfolioState,
+        reason: str = "manual",
+    ) -> Optional[Trade]:
+        """
+        Close an existing position (long via SELL, short via BUY-to-cover).
+        """
+        ticker = position.ticker
+        shares = abs(position.shares)
+        side = OrderSide.SELL if position.shares > 0 else OrderSide.BUY
+        close_action = (
+            DecisionAction.SELL if side == OrderSide.SELL else DecisionAction.BUY
+        )
+
+        if not await self._broker.is_market_open():
+            logger.warning(f"Market is closed, cannot close position for {ticker}")
+            return None
+
+        logger.info(
+            f"Placing CLOSE order: {ticker} x{shares} side={side.value.upper()} "
+            f"(reason: {reason})"
+        )
+        result = await self._broker.place_market_order(
+            ticker=ticker,
+            side=side,
+            shares=shares,
+        )
+        if not result.is_filled:
+            logger.error(
+                f"Close order failed for {ticker}: {result.status.value} - {result.message}"
+            )
+            return None
+
+        entry_value = position.entry_price * Decimal(shares)
+        exit_value = result.average_price * Decimal(result.filled_shares)
+        entry_commission = self.risk_manager.calculate_commission(entry_value)
+        total_commission = entry_commission + result.commission
+        if position.shares > 0:
+            realized_pnl = (exit_value - entry_value) - total_commission
+        else:
+            realized_pnl = (entry_value - exit_value) - total_commission
+
+        trade = Trade(
+            ticker=ticker,
+            action=close_action,
+            shares=result.filled_shares,
+            price=result.average_price,
+            timestamp=result.timestamp,
+            status=TradeStatus.CLOSED,
+            commission=result.commission,
+            order_id=result.order_id,
+            exit_price=result.average_price,
+            exit_time=result.timestamp,
+            realized_pnl=realized_pnl,
+            exit_reason=reason,
+        )
+        trade.id = self.db.save_trade(trade)
+
+        pnl_str = f"+{realized_pnl:.2f}" if realized_pnl > 0 else f"{realized_pnl:.2f}"
+        logger.info(
+            f"CLOSED POSITION: {ticker} x{result.filled_shares} @ {result.average_price} "
+            f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
+        )
+        return trade
+
     async def execute_sell(
         self,
         position: Position,
@@ -187,73 +305,22 @@ class ExecutionAgent:
         Returns:
             Trade object if successful, None otherwise
         """
-        ticker = position.ticker
-        shares = position.shares
-
-        # Check if market is open
-        if not await self._broker.is_market_open():
-            logger.warning(f"Market is closed, cannot execute sell for {ticker}")
-            return None
-
-        # Place sell order via broker
-        logger.info(f"Placing SELL order: {ticker} x{shares} (reason: {reason})")
-        result = await self._broker.place_market_order(
-            ticker=ticker,
-            side=OrderSide.SELL,
-            shares=shares,
-        )
-
-        if not result.is_filled:
-            logger.error(
-                f"SELL order failed for {ticker}: {result.status.value} - {result.message}"
-            )
-            return None
-
-        # Calculate P&L
-        entry_value = position.entry_price * Decimal(shares)
-        exit_value = result.average_price * Decimal(result.filled_shares)
-
-        # Account for both entry and exit commissions
-        entry_commission = self.risk_manager.calculate_commission(entry_value)
-        total_commission = entry_commission + result.commission
-        realized_pnl = (exit_value - entry_value) - total_commission
-
-        # Create trade record
-        trade = Trade(
-            ticker=ticker,
-            action=DecisionAction.SELL,
-            shares=result.filled_shares,
-            price=result.average_price,
-            timestamp=result.timestamp,
-            status=TradeStatus.CLOSED,
-            commission=result.commission,
-            order_id=result.order_id,
-            exit_price=result.average_price,
-            exit_time=result.timestamp,
-            realized_pnl=realized_pnl,
-            exit_reason=reason,
-        )
-        trade.id = self.db.save_trade(trade)
-
-        pnl_str = f"+{realized_pnl:.2f}" if realized_pnl > 0 else f"{realized_pnl:.2f}"
-        logger.info(
-            f"EXECUTED SELL: {ticker} x{result.filled_shares} @ {result.average_price} "
-            f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
-        )
-
-        return trade
+        return await self.close_position(position, portfolio, reason=reason)
 
     def create_position(
         self,
         trade: Trade,
     ) -> Position:
-        """Create a Position object from an executed BUY trade."""
+        """Create a Position object from an executed opening trade."""
+        is_short = trade.action == DecisionAction.SELL
         stop_loss, take_profit = self.risk_manager.calculate_position_limits(
-            trade.price
+            trade.price,
+            is_short=is_short,
         )
+        signed_shares = -trade.shares if is_short else trade.shares
         return Position(
             ticker=trade.ticker,
-            shares=trade.shares,
+            shares=signed_shares,
             entry_price=trade.price,
             entry_time=trade.timestamp,
             current_price=trade.price,

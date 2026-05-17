@@ -29,6 +29,7 @@ class RiskSettings(BaseSettings):
     max_drawdown_pct: float = 10.0
     max_sector_concentration_pct: float = 40.0
     max_correlated_positions: int = 3
+    max_open_shorts: int = 2
     min_expected_move_pct: float = 0.5  # 5x commission
 
 
@@ -96,6 +97,7 @@ class NewsSettings(BaseSettings):
     llm_model: str = "deepseek/deepseek-v4-pro"
     llm_timeout_sec: int = 90
     news_days_back: int = 14
+    tv_news_days_back: int = 45
     news_limit: int = 30
     # Decision thresholds
     min_confidence: int = 5  # 0-10 scale, decisions below this are treated as skip

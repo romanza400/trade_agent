@@ -35,6 +35,7 @@ def _get_news_agent():
                 model=settings.news.llm_model,
                 timeout_sec=settings.news.llm_timeout_sec,
                 news_days_back=settings.news.news_days_back,
+                tv_news_days_back=settings.news.tv_news_days_back,
                 news_limit=settings.news.news_limit,
             )
         except Exception as e:
@@ -80,6 +81,7 @@ class JudgeAgent:
         current_price: float,
         cash_rub: float,
         open_positions: int,
+        market_context: Optional[dict] = None,
     ) -> TradeDecision:
         """
         Make a trading decision using LLM-based news agent.
@@ -112,6 +114,7 @@ class JudgeAgent:
                 boosting_proba_up=boosting_signal.proba_up,
                 cash_rub=cash_rub,
                 open_positions=open_positions,
+                market_context=market_context or {},
             )
             
             # Convert LLM decision to TradeDecision
@@ -356,6 +359,7 @@ class JudgeAgent:
         current_prices: dict[str, float],
         cash_rub: float,
         open_positions: int,
+        market_context: Optional[dict] = None,
     ) -> list[TradeDecision]:
         """
         Make LLM-based decisions for multiple candidates.
@@ -391,6 +395,7 @@ class JudgeAgent:
                 current_price=price,
                 cash_rub=cash_rub,
                 open_positions=open_positions,
+                market_context=market_context,
             )
             decisions.append(decision)
         

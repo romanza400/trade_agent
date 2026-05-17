@@ -215,3 +215,10 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 /moex_v2.iml
+.env
+*.csv
+*.db
+data/
+tmp/
+__pycache__/
+*.pyc
