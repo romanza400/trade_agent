@@ -302,8 +302,7 @@ class TradingBot:
         flat_ok = await self._flatten_broker_positions_at_cycle_start()
         if not flat_ok:
             logger.warning(
-                "Flatten не довёл брокер до ноля — скрининг и LLM всё равно выполняем; "
-                "новые входы (взвешенные заявки) в конце цикла будут пропущены"
+                "Flatten не довёл брокер до ноля — цикл продолжаем; хвосты учитыются в слотах и reconcile"
             )
         # Синхронизация cash с брокером после flatten; расчёт долей — после полного анализа ниже.
         await self._get_rebalance_allocatable_cash()
@@ -464,15 +463,6 @@ class TradingBot:
                 f"score={score:.4f} conf={conf:.4f} proba_up={proba_up:.4f}"
             )
 
-        if not flat_ok:
-            logger.error(
-                "REBALANCE_SKIP_ENTRIES: брокер не в нуле после flatten — "
-                "новые заявки не отправляем (хвосты + top_n дали бы переполнение портфеля)"
-            )
-            self.portfolio.timestamp = datetime.now()
-            self.db.save_portfolio_snapshot(self.portfolio)
-            return
-
         # Refresh broker cash before each leg so margin/commission matches Arenago after prior fills.
         for leg_idx, (score, action, _conf, _proba_up, decision) in enumerate(selected):
             rem_scores = sum(item[0] for item in selected[leg_idx:])
@@ -530,8 +520,7 @@ class TradingBot:
 
         Returns:
             True если после всех раундов на брокере нет открытых позиций.
-            False если остались позиции — см. REBALANCE_SKIP_ENTRIES в цикле
-            (новые заявки не ставим, скрининг/LLM не отменяются).
+            False если остались позиции (логируется в цикле; взвешенный вход не блокируется).
         """
         logger.info("Rebalance step 0: Fetching broker positions for full flatten")
         now_utc = datetime.now(timezone.utc)
