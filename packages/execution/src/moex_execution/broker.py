@@ -371,8 +371,12 @@ class ArenagoBroker(BaseBroker):
         API: POST /api/submit_order
 
         Поле ``quantity`` в payload: по умолчанию **лоты** (см. ``ARENAGO_SUBMIT_QUANTITY_IN_LOTS``).
-        Параметр ``shares`` у метода всегда в **акциях**; кратность лоту — вниз при открытии,
-        вверх при закрытии (``closing_position``).
+        Параметр ``shares`` у метода всегда в **акциях**; при открытии — кратность лоту вниз.
+        При закрытии — **не больше** фактической позиции: сначала целые лоты вниз (хвост —
+        следующей заявкой в ``close_position`` / раунде flatten); хвост меньше лота уходит в API
+        как ``quantity`` в **штуках** (см. предупреждение в логе), иначе при ceil до лота
+        запрашивалось бы больше акций, чем есть (напр. 117 → 12 лотов = 120), и сделка могла
+        отклоняться или не дожиматься.
         """
         self._order_counter += 1
         order_id = f"ARENA-{self._order_counter:08d}"
@@ -393,15 +397,47 @@ class ArenagoBroker(BaseBroker):
                 timestamp=datetime.now(),
                 message="Invalid shares <= 0",
             )
+
+        # Как трактовать поле quantity в ответе API для этой заявки
+        payload_quantity_in_lots = self._submit_quantity_in_lots
+        quantity_lots: int
+
         if closing_position:
-            quantity_lots = (shares + lot_size - 1) // lot_size
-            shares_rounded = quantity_lots * lot_size
-            if shares_rounded != shares:
-                logger.info(
-                    f"[ARENAGO] {ticker} close: round UP to {shares_rounded} sh "
-                    f"({quantity_lots} lots × {lot_size}) from {shares}"
+            lots_floor = shares // lot_size
+            whole_shares = lots_floor * lot_size
+            tail = shares - whole_shares
+            if lots_floor > 0:
+                quantity_lots = lots_floor
+                shares = whole_shares
+                if tail > 0:
+                    logger.info(
+                        f"[ARENAGO] {ticker} close: clip to {shares} sh "
+                        f"({quantity_lots} lots × {lot_size}); tail {tail} sh on next leg"
+                    )
+            elif tail > 0:
+                quantity_lots = 0
+                shares = tail
+                if self._submit_quantity_in_lots:
+                    logger.warning(
+                        f"[ARENAGO] {ticker} close: odd-lot tail {shares} sh "
+                        f"(< lot_size={lot_size}); sending quantity as SHARES. "
+                        "If the order is rejected or size is wrong, set "
+                        "ARENAGO_SUBMIT_QUANTITY_IN_LOTS=false for this bot."
+                    )
+                payload_quantity_in_lots = False
+            else:
+                return OrderResult(
+                    order_id=order_id,
+                    ticker=ticker,
+                    side=side,
+                    requested_shares=0,
+                    filled_shares=0,
+                    average_price=Decimal("0"),
+                    commission=Decimal("0"),
+                    status=OrderStatus.REJECTED,
+                    timestamp=datetime.now(),
+                    message="Close size rounds to zero lots",
                 )
-            shares = shares_rounded
         else:
             remainder = shares % lot_size
             if remainder:
@@ -427,7 +463,7 @@ class ArenagoBroker(BaseBroker):
 
         direction = "B" if side == OrderSide.BUY else "S"
 
-        if self._submit_quantity_in_lots:
+        if payload_quantity_in_lots:
             payload_qty = quantity_lots
         else:
             payload_qty = shares
@@ -478,7 +514,7 @@ class ArenagoBroker(BaseBroker):
                 elif filled_qty_raw > 0:
                     filled_shares = (
                         filled_qty_raw * lot_size
-                        if self._submit_quantity_in_lots
+                        if payload_quantity_in_lots
                         else filled_qty_raw
                     )
                 else:
@@ -489,7 +525,7 @@ class ArenagoBroker(BaseBroker):
                 commission = order_value * self.commission_rate
 
                 lots_sent = quantity_lots
-                qty_note = "lots" if self._submit_quantity_in_lots else "sh"
+                qty_note = "lots" if payload_quantity_in_lots else "sh"
                 logger.info(
                     f"[ARENAGO] {side.value.upper()} {ticker} x{filled_shares} sh "
                     f"(req {shares} sh; payload {payload_qty} {qty_note} ≈ {lots_sent} lot × {lot_size}) "
