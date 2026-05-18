@@ -52,3 +52,50 @@ Error response
 {"error": "ERROR: INSUFFICIENT CASH"} - Недостаточно средств
 {"error": "ERROR: BOT {bot_name} HAS REACHED DAILY TRADE LIMIT"} - Лимит 1000 сделок в день
 ```
+
+
+
+---
+```shell
+curl -X GET "https://arenago.ru/api/bots" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a"
+[{"cash_balance":1000000.0,"name":"YA_week"}]
+curl -X GET "https://arenago.ru/api/positions/YA_week" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a"
+[]
+curl -X GET "https://arenago.ru/api/trades/YA_week" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a"
+[]
+curl -X POST "https://arenago.ru/api/submit_order" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a" \
+     -d '{
+         "direction": "B",
+         "secid": "SBER",
+         "quantity": 10,
+         "bot": "YA_week"
+     }'
+{"error":"ERROR: \u0410\u041a\u0426\u0418\u0418 MARKET CLOSED"}
+curl -X POST "https://arenago.ru/api/submit_order" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a" \
+     -d '{
+         "direction": "B",
+         "secid": "SBER",
+         "quantity": 10,
+         "bot": "YA_week"
+     }'
+{"commission":1.62,"message":"Trade submitted successfully","order_value":3234.4,"price":323.44,"quantity":10,"remaining_cash":996763.98,"success":true}
+curl -X GET "https://arenago.ru/api/positions/YA_week" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a"
+[{"average_price":323.44,"bot":"YA_week","direction":"B","id":11332,"nickname":"romalevints","position":10,"secid":"SBER","updatedate":"2026-05-17","updatetime":"08:30:09.899078"}]
+curl -X GET "https://arenago.ru/api/trades/YA_week" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a"
+[{"bot":"YA_week","direction":"B","id":53050,"nickname":"romalevints","price":323.44,"quantity":10,"secid":"SBER","tradedate":"2026-05-17","tradetime":"08:30:10.011015"}]
+☁  ~
+☁  ~
+curl -X GET "https://arenago.ru/api/positions/YA_week" \
+     -H "Authorization: 6f5c14bc79aa8c8e4b3328592b3f6e6f0543e4ece9da0ac445fc0d766c0b9d8a"
+[{"average_price":323.44,"bot":"YA_week","direction":"B","id":11332,"nickname":"romalevints","position":10,"secid":"SBER","updatedate":"2026-05-17","updatetime":"08:30:09.899078"}]
+
+```

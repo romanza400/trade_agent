@@ -66,9 +66,9 @@ class BoostingPredictor:
     
     def __init__(
         self,
-        model_path: str = "data/artifacts/model.pkl",
-        features_path: str = "data/artifacts/features.pkl",
-        fill_values_path: Optional[str] = "data/artifacts/fill_values.pkl",
+        model_path: str = "config/artifacts/model.pkl",
+        features_path: str = "config/artifacts/features.pkl",
+        fill_values_path: Optional[str] = "config/artifacts/fill_values.pkl",
         cache_dir: str = "data/cache",
         moex_key_env: str = "MOEX_KEY",
     ):

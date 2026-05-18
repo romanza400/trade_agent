@@ -82,7 +82,7 @@ schedule:
 # Data settings
 data:
   moex_base_url: "https://iss.moex.com/iss"
-  data_dir: "./data"
+#  data_dir: "./data"
   sqlite_db: "trading.db"
   parquet_dir: "ohlcv"
   api_rate_limit_per_second: 1.0
@@ -90,10 +90,10 @@ data:
 # ML Boosting model settings
 boosting:
   enabled: true
-  model_path: "data/artifacts/model.pkl"
-  features_path: "data/artifacts/features.pkl"
-  fill_values_path: "data/artifacts/fill_values.pkl"
-  cache_dir: "data/cache"
+  model_path: "config/artifacts/model.pkl"
+  features_path: "config/artifacts/features.pkl"
+  fill_values_path: "config/artifacts/fill_values.pkl"
+#  cache_dir: "data/cache"
   lookback_days: 45            # Days of data for prediction
   warmup_days: 180             # Warmup for indicator stability
   candle_period: "3h"          # 3-hour candles (model training interval)
