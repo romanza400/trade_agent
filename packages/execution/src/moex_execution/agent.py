@@ -253,18 +253,32 @@ class ExecutionAgent:
             logger.error(f"Could not get current price for {ticker}")
             return None
 
-        # Estimate trade value and check cash
+        # Estimate trade value. Если денег «почти хватает» (округление по лотам +
+        # комиссия дали небольшой перебор по cash брокера) — урезаем shares ровно
+        # настолько, чтобы влезть, и продолжаем. Так лечится классический кейс
+        # «третья нога не открылась» при overshoot ~0.02% после двух первых ног.
         estimated_value = current_price * Decimal(shares)
-        estimated_commission = self.risk_manager.calculate_commission(
-            estimated_value
-        )
+        estimated_commission = self.risk_manager.calculate_commission(estimated_value)
         total_estimated_cost = estimated_value + estimated_commission
 
         if portfolio.cash < total_estimated_cost:
-            logger.warning(
-                f"Insufficient cash for {ticker}: need ~{total_estimated_cost}, have {portfolio.cash}"
+            commission_rate = Decimal(str(self.settings.trading.commission_rate))
+            affordable_value = portfolio.cash / (Decimal(1) + commission_rate)
+            max_shares = int(affordable_value / current_price) if current_price > 0 else 0
+            if max_shares <= 0:
+                logger.warning(
+                    f"Insufficient cash for {ticker}: even 1 share doesn't fit "
+                    f"(need ~{total_estimated_cost}, have {portfolio.cash}); skipping"
+                )
+                return None
+            logger.info(
+                f"Trim {ticker} shares to fit broker cash: {shares} → {max_shares} "
+                f"(was need ~{total_estimated_cost}, have {portfolio.cash})"
             )
-            return None
+            shares = max_shares
+            estimated_value = current_price * Decimal(shares)
+            estimated_commission = self.risk_manager.calculate_commission(estimated_value)
+            total_estimated_cost = estimated_value + estimated_commission
 
         # Check if market is open
         if not await self._broker.is_market_open():
