@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 import yaml
-from pydantic import Field
+from pydantic import ConfigDict, Field
 from pydantic_settings import BaseSettings
 
 
@@ -54,13 +54,16 @@ class UniverseSettings(BaseSettings):
 
 class ScheduleSettings(BaseSettings):
     """Trading schedule settings (MSK timezone)."""
+
+    model_config = ConfigDict(extra="ignore")
+
     weekday_start: str = "07:00"
     weekday_end: str = "23:50"
     weekend_start: str = "10:00"
     weekend_end: str = "19:00"
     poll_interval_seconds: int = 30
-    cycle_interval_minutes: int = 60  # Run main cycle every hour
-    rebalance_enabled: bool = False
+    # Legacy: unused when cadence comes from rebalance_day_pattern / rebalance_test_interval_minutes.
+    cycle_interval_minutes: int = 60
     rebalance_day_pattern: list[int] = Field(default_factory=lambda: [2, 3])
     rebalance_test_interval_minutes: int = 0
     rebalance_top_n: int = 3

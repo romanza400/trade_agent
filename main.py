@@ -177,154 +177,25 @@ class TradingBot:
     
     async def run_cycle(self) -> None:
         """
-        Run one complete trading cycle.
-        
-        BORROWED: Updated to use boosting model and LLM decisions from team-40-romalev.
-        
-        MAIN TRADING LOOP:
-        1. Checks if market is open
-        2. Screens universe
-        3. Generates boosting signals (ML model)
-        4. Makes LLM-based decisions
-        5. Validates with risk manager
-        6. Executes trades
-        7. Checks existing positions for exits
+        Один полный цикл: закрыть все позиции у брокера → скрининг → бустинг → LLM →
+        взвешенный набор до rebalance_top_n (см. _run_trading_cycle).
         """
         logger.info("%s\nStarting trading cycle\n%s", LOG_SEPARATOR, LOG_SEPARATOR)
         cycle_start = datetime.now()
-        # Step 1: Check market status
         # is_open = await self.executor.is_market_open()
-        is_open = True # TODO temporary for testing
+        is_open = True  # TODO temporary for testing
         if not is_open:
             logger.info("Market is closed, skipping cycle")
             return
 
-        if self.settings.schedule.rebalance_enabled:
-            await self._run_rebalance_cycle()
-            return
-        
-        # Step 2: Check existing positions for exits
-        await self._check_exits()
-        
-        # Step 3: Screen universe
-        logger.info("Step 1: Screening universe...")
-        candidates = await self.screener.screen()
-        
-        if not candidates:
-            logger.warning("No candidates passed screening")
-            return
-        
-        logger.info(f"Universe: {len(candidates)} candidates")
-        self.db.log_universe_screen(candidates)
-        
-        # Step 4: Generate boosting signals (ML model)
-        # BORROWED: Uses boosting model from team-40-romalev
-        logger.info("Step 2: Generating boosting signals...")
-        boosting_signals = await self.signal_agent.generate_boosting_signals(candidates)
-        technical_signals = await self.signal_agent.generate_signals(candidates)
-        logger.info("Step 3: Getting current prices (full candidate list)...")
-        tickers_all = [c.ticker for c in candidates]
-        current_prices = await self.moex_client.get_current_prices(tickers_all)
+        await self._run_trading_cycle()
 
-        # Convert Decimal prices to float for LLM
-        prices_float = {k: float(v) for k, v in current_prices.items()}
-        boosting_signals = _complete_boosting_for_llm(
-            candidates, boosting_signals, prices_float
-        )
-        boosting_probas_log = {  #NEWS CHECK
-            ticker: round(float(signal.proba_up), 6)  #NEWS CHECK
-            for ticker, signal in sorted(boosting_signals.items())  #NEWS CHECK
-        }  #NEWS CHECK
-        logger.info(  #NEWS CHECK
-            f"[NEWS CHECK] BOOSTING PROBAS: {json.dumps(boosting_probas_log, ensure_ascii=False)}"  #NEWS CHECK
-        )  #NEWS CHECK
-
-        # Step 6: LLM по каждому кандидату (бустинг+новости+техника внутри агента)
-        logger.info("Step 4: Making LLM-based trading decisions (full universe)...")
-        imoex_context = await self.moex_client.get_imoex_market_context()  #NEWS CHECK
-        if imoex_context:  #NEWS CHECK
-            logger.info(  #NEWS CHECK
-                f"[NEWS CHECK] IMOEX CONTEXT: {json.dumps(imoex_context, ensure_ascii=False)}"  #NEWS CHECK
-            )  #NEWS CHECK
-        decisions = self.judge.batch_decide_with_llm(
-            candidates=candidates,
-            boosting_signals=boosting_signals,
-            current_prices=prices_float,
-            cash_rub=float(self.portfolio.cash),
-            open_positions=len(self.portfolio.positions),
-            market_context=imoex_context,
-            technical_signals=technical_signals,
-        )
-        
-        # Step 7: Filter for actionable decisions (BUY and SELL)
-        buy_decisions = [d for d in decisions if d.action == DecisionAction.BUY]
-        sell_decisions = [d for d in decisions if d.action == DecisionAction.SELL]
-        
-        if not buy_decisions:
-            logger.info("No BUY decisions in this cycle")
-        else:
-            ranked_buy_decisions = []
-            for decision in buy_decisions:
-                signal = boosting_signals.get(decision.ticker) if boosting_signals else None
-                proba_up = float(getattr(signal, "proba_up", 0.5))
-                ml_buy = max(0.0, (proba_up - 0.5) * 2.0)
-                conf = max(0.0, min(1.0, float(decision.confidence)))
-                score_buy = 0.6 * conf + 0.4 * ml_buy
-                ranked_buy_decisions.append((score_buy, conf, ml_buy, proba_up, decision))
-            
-            ranked_buy_decisions.sort(key=lambda x: x[0], reverse=True)
-            buy_decisions = [item[4] for item in ranked_buy_decisions]
-            
-            logger.info(f"{len(buy_decisions)} BUY decisions to validate (ranked)")
-            for rank, (score_buy, conf, ml_buy, proba_up, decision) in enumerate(
-                ranked_buy_decisions, start=1
-            ):
-                logger.info(
-                    f"BUY rank #{rank} {decision.ticker}: "
-                    f"score={score_buy:.4f} (conf={conf:.4f}, ml_buy={ml_buy:.4f}, proba_up={proba_up:.4f})"
-                )
-        
-        if not sell_decisions:
-            logger.info("No SELL decisions in this cycle")
-        else:
-            ranked_sell_decisions = []
-            for decision in sell_decisions:
-                signal = boosting_signals.get(decision.ticker) if boosting_signals else None
-                proba_up = float(getattr(signal, "proba_up", 0.5))
-                ml_sell = max(0.0, (0.5 - proba_up) * 2.0)
-                conf = max(0.0, min(1.0, float(decision.confidence)))
-                score_sell = 0.6 * conf + 0.4 * ml_sell
-                ranked_sell_decisions.append((score_sell, conf, ml_sell, proba_up, decision))
-            
-            ranked_sell_decisions.sort(key=lambda x: x[0], reverse=True)
-            sell_decisions = [item[4] for item in ranked_sell_decisions]
-            
-            logger.info(f"{len(sell_decisions)} SELL decisions to validate (ranked)")
-            for rank, (score_sell, conf, ml_sell, proba_up, decision) in enumerate(
-                ranked_sell_decisions, start=1
-            ):
-                logger.info(
-                    f"SELL rank #{rank} {decision.ticker}: "
-                    f"score={score_sell:.4f} (conf={conf:.4f}, ml_sell={ml_sell:.4f}, proba_up={proba_up:.4f})"
-                )
-        
-        # Step 8: Validate and execute trades
-        for decision in buy_decisions:
-            await self._process_buy_decision(decision)
-        
-        for decision in sell_decisions:
-            await self._process_sell_decision(decision)
-        
-        # Step 9: Update portfolio snapshot
-        self.portfolio.timestamp = datetime.now()
-        
-        # Update peak equity if current equity is higher
         if self.portfolio.total_equity > self.portfolio.peak_equity:
             self.portfolio.peak_equity = self.portfolio.total_equity
-        
+
+        self.portfolio.timestamp = datetime.now()
         self.db.save_portfolio_snapshot(self.portfolio)
-        
-        # Log cycle summary
+
         cycle_duration = (datetime.now() - cycle_start).total_seconds()
         logger.info(
             f"Cycle complete in {cycle_duration:.1f}s | "
@@ -333,145 +204,6 @@ class TradingBot:
             f"Positions: {len(self.portfolio.positions)} | "
             f"Drawdown: {self.portfolio.drawdown_pct:.2f}%"
         )
-    
-    async def _process_buy_decision(self, decision) -> None:
-        """Process a BUY decision through risk validation and execution."""
-        ticker = decision.ticker
-        existing = next((p for p in self.portfolio.positions if p.ticker == ticker), None)
-        if existing is not None and existing.shares < 0:
-            # BUY signal on an open short: cover short first.
-            trade = await self.executor.close_position(
-                existing, self.portfolio, reason="model-buy-signal"
-            )
-            if trade:
-                self.portfolio.positions = [
-                    p for p in self.portfolio.positions if p.ticker != existing.ticker
-                ]
-                self.portfolio.cash -= (trade.price * trade.shares + trade.commission)
-                logger.info(
-                    f"Closed short by BUY decision: {existing.ticker} x{trade.shares} @ {trade.price}"
-                )
-            return
-        
-        # Get current price and lot size
-        current_price = await self.moex_client.get_current_price(ticker)
-        if current_price is None:
-            logger.warning(f"Could not get price for {ticker}")
-            return
-        
-        sec_info = await self.moex_client.get_security_info(ticker)
-        lot_size = sec_info.get("lot_size", 1) if sec_info else 1
-        # Validate with risk manager
-        validation = self.risk_manager.validate_trade(
-            decision, self.portfolio, current_price, lot_size
-        )
-        
-        if not validation.approved:
-            logger.info(f"Risk rejected {ticker}: {validation.reason}")
-            self.db.log_event(
-                "INFO", f"Trade rejected: {validation.reason}",
-                component="risk_manager",
-                data={"ticker": ticker, "reason": validation.reason}
-            )
-            return
-        
-        # Update decision with position sizing
-        decision.position_size_rub = validation.position_size_rub
-        decision.shares = validation.shares
-        
-        # Log the decision
-        self.db.log_decision(decision)
-        
-        # Execute the trade
-        trade = await self.executor.execute_buy(decision, self.portfolio)
-        
-        if trade:
-            # Create position and update portfolio
-            position = self.executor.create_position(trade)
-            self.portfolio.positions.append(position)
-            self.portfolio.cash -= (trade.price * trade.shares + trade.commission)
-            
-            logger.info(
-                f"Opened position: {ticker} x{trade.shares} @ {trade.price}"
-            )
-    
-    async def _process_sell_decision(self, decision) -> None:
-        """Process a SELL decision: close long if exists, else open short."""
-        ticker = decision.ticker
-        position = next((p for p in self.portfolio.positions if p.ticker == ticker), None)
-        
-        if position is not None:
-            if position.shares < 0:
-                logger.info(f"SELL decision for {ticker} skipped: short already open")
-                return
-            trade = await self.executor.close_position(
-                position, self.portfolio, reason="model-sell-signal"
-            )
-            if trade:
-                self.portfolio.positions = [
-                    p for p in self.portfolio.positions if p.ticker != position.ticker
-                ]
-                self.portfolio.cash += (trade.price * trade.shares - trade.commission)
-                logger.info(
-                    f"Closed long by SELL decision: {position.ticker} x{trade.shares} @ {trade.price}"
-                )
-            return
-
-        # No position yet -> try to open short.
-        current_price = await self.moex_client.get_current_price(ticker)
-        if current_price is None:
-            logger.warning(f"Could not get price for {ticker}")
-            return
-        sec_info = await self.moex_client.get_security_info(ticker)
-        lot_size = sec_info.get("lot_size", 1) if sec_info else 1
-        validation = self.risk_manager.validate_trade(
-            decision, self.portfolio, current_price, lot_size
-        )
-        if not validation.approved:
-            logger.info(f"Risk rejected short {ticker}: {validation.reason}")
-            self.db.log_event(
-                "INFO", f"Short rejected: {validation.reason}",
-                component="risk_manager",
-                data={"ticker": ticker, "reason": validation.reason}
-            )
-            return
-        decision.position_size_rub = validation.position_size_rub
-        decision.shares = validation.shares
-        self.db.log_decision(decision)
-        trade = await self.executor.execute_short(decision, self.portfolio)
-        if trade:
-            short_position = self.executor.create_position(trade)
-            self.portfolio.positions.append(short_position)
-            self.portfolio.cash += (trade.price * trade.shares - trade.commission)
-            logger.info(
-                f"Opened short position: {ticker} x{trade.shares} @ {trade.price}"
-            )
-    
-    async def _check_exits(self) -> None:
-        """Check existing positions for exit conditions."""
-        if not self.portfolio.positions:
-            return
-        logger.info(f"Checking {len(self.portfolio.positions)} positions for exits...")
-        
-        exits = await self.monitor.single_check(self.portfolio) # TODO review this logic thoroughly
-        
-        for position, signal in exits:
-            trade = await self.executor.close_position(
-                position, self.portfolio, reason=signal.exit_type
-            )
-            if trade:
-                # Update portfolio
-                self.portfolio.positions = [
-                    p for p in self.portfolio.positions if p.ticker != position.ticker
-                ]
-                if position.shares > 0:
-                    self.portfolio.cash += (trade.price * trade.shares - trade.commission)
-                else:
-                    self.portfolio.cash -= (trade.price * trade.shares + trade.commission)
-                logger.info(
-                    f"Closed position: {position.ticker} | "
-                    f"P&L: {trade.realized_pnl} | Reason: {signal.exit_type}"
-                )
 
     @staticmethod
     def _rebalance_ranked_item_as_buy(
@@ -552,14 +284,14 @@ class TradingBot:
 
         return list(buy_ranked) + promoted, sell_pool
 
-    async def _run_rebalance_cycle(self) -> None:
+    async def _run_trading_cycle(self) -> None:
         """
-        Rebalance mode:
-        1) Flatten broker positions at cycle start.
-        2) Build ranked BUY/SELL candidates.
-        3) Open weighted top-N positions with max short cap.
+        Единый цикл:
+        1) Flatten позиций у брокера.
+        2) Ранжирование BUY/SELL после LLM.
+        3) Взвешенный вход в rebalance_top_n ног с лимитом шортов.
         """
-        logger.info("Rebalance mode enabled: flatten -> rank -> allocate")
+        logger.info("Trading cycle: flatten → screen → LLM → weighted allocate")
         rebalance_cycle_id = datetime.now(timezone.utc).isoformat()
         logger.info(
             "REBALANCE_FULL_CYCLE cycle_id=%s — полный прогон: flatten→скринер→бустинг→"
@@ -641,10 +373,10 @@ class TradingBot:
             logger.info("No actionable decisions in rebalance cycle")
             return
 
-        # Always exactly 3 positions; top BUY first (including promoted weakest shorts if no LLM longs).
+        # Top BUY first (including promoted weakest shorts if no LLM longs), затем SELL до лимита.
         buy_ranked = [item for item in ranked_items if item[1] == DecisionAction.BUY.value]
         sell_ranked = [item for item in ranked_items if item[1] == DecisionAction.SELL.value]
-        target_positions = 3
+        target_positions = max(1, int(self.settings.schedule.rebalance_top_n))
         max_shorts = max(0, int(self.settings.schedule.rebalance_max_shorts))
 
         buy_ranked, sell_ranked = self._rebalance_promote_weakest_shorts_to_buys(
@@ -777,7 +509,7 @@ class TradingBot:
             trade = await self.executor.close_position(
                 synthetic_position,
                 self.portfolio,
-                reason="rebalance-flatten-start",
+                reason="cycle-flatten-start",
             )
             if not trade:
                 logger.warning(f"Failed to flatten {ticker} x{qty}")
@@ -881,10 +613,7 @@ class TradingBot:
         return lots * lot_size
 
     def _next_cycle_timeout_seconds(self) -> int:
-        """Compute delay before the next cycle."""
-        if not self.settings.schedule.rebalance_enabled:
-            return max(60, int(self.settings.schedule.cycle_interval_minutes * 60))
-
+        """Пауза до следующего цикла: тестовые минуты или rebalance_day_pattern (дни)."""
         now_local = datetime.now().astimezone()
         test_minutes = int(self.settings.schedule.rebalance_test_interval_minutes)
         if test_minutes > 0:
@@ -954,41 +683,36 @@ class TradingBot:
         """Run the trading bot continuously."""
         self._running = True
         await self.initialize()
-        if self.settings.schedule.rebalance_enabled:
-            logger.info(
-                "Bot running in rebalance mode: flatten on cycle start, "
-                "target_positions=3 (BUY first, then up to max_shorts SELL), "
-                f"max_shorts={self.settings.schedule.rebalance_max_shorts}, "
-                f"day_pattern={self.settings.schedule.rebalance_day_pattern}, "
-                f"test_interval_min={self.settings.schedule.rebalance_test_interval_minutes}"
-            )
-        else:
-            logger.info(
-                f"Bot running. Cycle interval: {self.settings.schedule.cycle_interval_minutes} minutes"
-            )
+        logger.info(
+            "Bot running: each cycle flattens broker, then LLM + weighted entries — "
+            f"top_n={self.settings.schedule.rebalance_top_n}, "
+            f"max_shorts={self.settings.schedule.rebalance_max_shorts}, "
+            f"day_pattern={self.settings.schedule.rebalance_day_pattern}, "
+            f"test_interval_min={self.settings.schedule.rebalance_test_interval_minutes} "
+            "(if >0, overrides day_pattern)"
+        )
         while self._running:
             try:
-                if self.settings.schedule.rebalance_enabled:
-                    now_local = datetime.now().astimezone()
-                    if not self._is_within_market_window(now_local):
-                        next_start = self._next_market_window_start(now_local)
-                        wait_seconds = max(
-                            60,
-                            int((next_start - now_local).total_seconds())
+                now_local = datetime.now().astimezone()
+                if not self._is_within_market_window(now_local):
+                    next_start = self._next_market_window_start(now_local)
+                    wait_seconds = max(
+                        60,
+                        int((next_start - now_local).total_seconds())
+                    )
+                    logger.info(
+                        f"Outside market window at {now_local.isoformat()}; "
+                        f"waiting until {next_start.isoformat()} ({wait_seconds}s)"
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            self._shutdown_event.wait(),
+                            timeout=wait_seconds
                         )
-                        logger.info(
-                            f"Outside market window at {now_local.isoformat()}; "
-                            f"waiting until {next_start.isoformat()} ({wait_seconds}s)"
-                        )
-                        try:
-                            await asyncio.wait_for(
-                                self._shutdown_event.wait(),
-                                timeout=wait_seconds
-                            )
-                            break
-                        except asyncio.TimeoutError:
-                            pass
-                        continue
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
 
                 await self.run_cycle()
                 timeout_seconds = self._next_cycle_timeout_seconds()

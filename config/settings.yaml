@@ -53,10 +53,11 @@ schedule:
   weekend_start: "10:00"
   weekend_end: "19:00"
   poll_interval_seconds: 30   # Price polling interval
-  cycle_interval_minutes: 60  # Main cycle interval
-  rebalance_enabled: true    # true = each cycle: sell all -> buy weighted top-N
-  rebalance_day_pattern: [2, 3]  # Production cadence in days (2 then 3 then repeat)
-  rebalance_test_interval_minutes: 2  # >0 overrides day pattern for fast testing 1440 (1 day) 2880 (2 days) >0 ЕСЛИ У НАС ТЕСТИРОВАНИЕ
+  # Unused: пауза между циклами берётся из rebalance_day_pattern или rebalance_test_interval_minutes.
+  cycle_interval_minutes: 60
+  # Интервал между полными циклами (каждый цикл: закрыть всё у брокера → скринер → LLM → взвешенный вход).
+  rebalance_day_pattern: [2, 3]  # Прод: через 2 дня, потом 3, по кругу (пока rebalance_test_interval_minutes = 0)
+  rebalance_test_interval_minutes: 45  # >0 — тест: пауза в минутах вместо day_pattern (на прод поставить 0)
   rebalance_top_n: 3
   rebalance_max_shorts: 2
   rebalance_cash_buffer_rub: 100
