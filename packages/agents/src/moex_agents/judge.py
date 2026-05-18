@@ -385,19 +385,35 @@ class JudgeAgent:
         
         for candidate in candidates:
             signal = boosting_signals.get(candidate.ticker)
-            if signal is None:
-                logger.warning(f"No boosting signal for {candidate.ticker}, skipping")
-                continue
-            
             price = current_prices.get(candidate.ticker)
-            if price is None:
-                logger.warning(f"No price for {candidate.ticker}, using boosting close")
-                price = signal.close_price
+            if signal is None:
+                logger.warning(
+                    f"No boosting signal for {candidate.ticker}, "
+                    "using neutral fallback (still calling LLM)"
+                )
+                fallback_close = (
+                    float(price)
+                    if price is not None and price > 0
+                    else 1.0
+                )
+                signal = BoostingSignal(
+                    ticker=candidate.ticker,
+                    timestamp=datetime.now(),
+                    proba_up=0.5,
+                    pred_up=False,
+                    signal_strength=0.0,
+                    close_price=fallback_close,
+                )
+            if price is None or price <= 0:
+                logger.warning(
+                    f"No price for {candidate.ticker}, using boosting close"
+                )
+                price = float(signal.close_price)
             
             decision = self.decide_with_llm(
                 candidate=candidate,
                 boosting_signal=signal,
-                current_price=price,
+                current_price=float(price),
                 cash_rub=cash_rub,
                 open_positions=open_positions,
                 market_context=market_context,

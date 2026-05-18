@@ -60,6 +60,8 @@ schedule:
   rebalance_top_n: 3
   rebalance_max_shorts: 2
   rebalance_cash_buffer_rub: 100
+  # false = только реальные LLM BUY для лонгов (без «слабейший шорт → лонг»). true — для тестов/агрессивного набора.
+  rebalance_allow_promoted_long: false
 
 # Data settings
 data:

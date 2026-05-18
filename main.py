@@ -59,6 +59,7 @@ def setup_logging(json_logs: bool = True, log_level: str = "INFO") -> None:
 # Import packages after logging setup
 from moex_core import (
     ALLOWED_TICKERS,
+    BoostingSignal,
     DecisionAction,
     PortfolioState,
     Position,
@@ -66,6 +67,7 @@ from moex_core import (
     Trade,
     TradeDecision,
     TradeStatus,
+    UniverseCandidate,
     get_settings,
 )
 from moex_data import DatabaseManager, MoexISSClient, OHLCVStorage
@@ -75,6 +77,37 @@ from moex_risk import RiskManager
 from moex_execution import ExecutionAgent, PositionMonitor
 
 logger = logging.getLogger(__name__)
+
+
+def _complete_boosting_for_llm(
+    candidates: list[UniverseCandidate],
+    raw_boosting: dict[str, BoostingSignal],
+    prices_float: dict[str, float],
+) -> dict[str, BoostingSignal]:
+    """
+    Добавляет нейтральный бустинг для тикеров без предсказания модели,
+    чтобы судья вызывал LLM по полному списку кандидатов (без пропусков).
+    """
+    out: dict[str, BoostingSignal] = dict(raw_boosting)
+    for c in candidates:
+        if c.ticker in out:
+            continue
+        px = prices_float.get(c.ticker)
+        if px is None or px <= 0:
+            logger.warning(
+                "Neutral boosting fallback for %s: no price, close_price=1.0",
+                c.ticker,
+            )
+            px = 1.0
+        out[c.ticker] = BoostingSignal(
+            ticker=c.ticker,
+            timestamp=datetime.now(),
+            proba_up=0.5,
+            pred_up=False,
+            signal_strength=0.0,
+            close_price=float(px),
+        )
+    return out
 
 
 class TradingBot:
@@ -189,6 +222,15 @@ class TradingBot:
         logger.info("Step 2: Generating boosting signals...")
         boosting_signals = await self.signal_agent.generate_boosting_signals(candidates)
         technical_signals = await self.signal_agent.generate_signals(candidates)
+        logger.info("Step 3: Getting current prices (full candidate list)...")
+        tickers_all = [c.ticker for c in candidates]
+        current_prices = await self.moex_client.get_current_prices(tickers_all)
+
+        # Convert Decimal prices to float for LLM
+        prices_float = {k: float(v) for k, v in current_prices.items()}
+        boosting_signals = _complete_boosting_for_llm(
+            candidates, boosting_signals, prices_float
+        )
         boosting_probas_log = {  #NEWS CHECK
             ticker: round(float(signal.proba_up), 6)  #NEWS CHECK
             for ticker, signal in sorted(boosting_signals.items())  #NEWS CHECK
@@ -196,38 +238,23 @@ class TradingBot:
         logger.info(  #NEWS CHECK
             f"[NEWS CHECK] BOOSTING PROBAS: {json.dumps(boosting_probas_log, ensure_ascii=False)}"  #NEWS CHECK
         )  #NEWS CHECK
-        
-        # Fallback to technical signals if boosting not available
-        if not boosting_signals:
-            logger.warning("No boosting signals, falling back to technical analysis")
-            signals = await self.signal_agent.generate_signals(candidates)
-            decisions = self.judge.batch_decide(candidates, signals)
-        else:
-            # Step 5: Get current prices for LLM decisions
-            logger.info("Step 3: Getting current prices...")
-            tickers = [c.ticker for c in candidates if c.ticker in boosting_signals]
-            current_prices = await self.moex_client.get_current_prices(tickers)
-            
-            # Convert Decimal prices to float for LLM
-            prices_float = {k: float(v) for k, v in current_prices.items()}
-            
-            # Step 6: Make LLM-based trading decisions
-            # BORROWED: Uses LLM decision logic from team-40-romalev
-            logger.info("Step 4: Making LLM-based trading decisions...")
-            imoex_context = await self.moex_client.get_imoex_market_context()  #NEWS CHECK
-            if imoex_context:  #NEWS CHECK
-                logger.info(  #NEWS CHECK
-                    f"[NEWS CHECK] IMOEX CONTEXT: {json.dumps(imoex_context, ensure_ascii=False)}"  #NEWS CHECK
-                )  #NEWS CHECK
-            decisions = self.judge.batch_decide_with_llm(
-                candidates=candidates,
-                boosting_signals=boosting_signals,
-                current_prices=prices_float,
-                cash_rub=float(self.portfolio.cash),
-                open_positions=len(self.portfolio.positions),
-                market_context=imoex_context,
-                technical_signals=technical_signals,
-            )
+
+        # Step 6: LLM по каждому кандидату (бустинг+новости+техника внутри агента)
+        logger.info("Step 4: Making LLM-based trading decisions (full universe)...")
+        imoex_context = await self.moex_client.get_imoex_market_context()  #NEWS CHECK
+        if imoex_context:  #NEWS CHECK
+            logger.info(  #NEWS CHECK
+                f"[NEWS CHECK] IMOEX CONTEXT: {json.dumps(imoex_context, ensure_ascii=False)}"  #NEWS CHECK
+            )  #NEWS CHECK
+        decisions = self.judge.batch_decide_with_llm(
+            candidates=candidates,
+            boosting_signals=boosting_signals,
+            current_prices=prices_float,
+            cash_rub=float(self.portfolio.cash),
+            open_positions=len(self.portfolio.positions),
+            market_context=imoex_context,
+            technical_signals=technical_signals,
+        )
         
         # Step 7: Filter for actionable decisions (BUY and SELL)
         buy_decisions = [d for d in decisions if d.action == DecisionAction.BUY]
@@ -479,8 +506,16 @@ class TradingBot:
     ]:
         """
         If LLM gave too few BUYs to respect max_shorts (need at least one long when shorts<=2),
-        promote weakest SELL rows to BUY: ascending hybrid short score, then higher proba_up.
+        optionally promote weakest SELL rows to BUY (only when rebalance_allow_promoted_long).
         """
+        if not bool(self.settings.schedule.rebalance_allow_promoted_long):
+            if not buy_ranked and sell_ranked:
+                logger.info(
+                    "Rebalance: rebalance_allow_promoted_long=false — "
+                    "no synthetic SELL→BUY; longs только при явном LLM BUY"
+                )
+            return list(buy_ranked), list(sell_ranked)
+
         min_longs_needed = max(0, target_positions - max_shorts)
         need = max(0, min_longs_needed - len(buy_ranked))
         if need == 0 or not sell_ranked:
@@ -525,8 +560,16 @@ class TradingBot:
         3) Open weighted top-N positions with max short cap.
         """
         logger.info("Rebalance mode enabled: flatten -> rank -> allocate")
+        rebalance_cycle_id = datetime.now(timezone.utc).isoformat()
+        logger.info(
+            "REBALANCE_FULL_CYCLE cycle_id=%s — полный прогон: flatten→скринер→бустинг→"
+            "LLM по каждому кандидату→ранг; synthetic_long=%s",
+            rebalance_cycle_id,
+            bool(self.settings.schedule.rebalance_allow_promoted_long),
+        )
         await self._flatten_broker_positions_at_cycle_start()
-        allocatable_cash = await self._get_rebalance_allocatable_cash()
+        # Синхронизация cash с брокером после flatten; расчёт долей — после полного анализа ниже.
+        await self._get_rebalance_allocatable_cash()
 
         logger.info("Rebalance step 1: Screening universe...")
         candidates = await self.screener.screen()
@@ -539,6 +582,13 @@ class TradingBot:
         logger.info("Rebalance step 2: Generating boosting signals...")
         boosting_signals = await self.signal_agent.generate_boosting_signals(candidates)
         technical_signals = await self.signal_agent.generate_signals(candidates)
+
+        tickers_all = [c.ticker for c in candidates]
+        current_prices = await self.moex_client.get_current_prices(tickers_all)
+        prices_float = {k: float(v) for k, v in current_prices.items()}
+        boosting_signals = _complete_boosting_for_llm(
+            candidates, boosting_signals, prices_float
+        )
         boosting_probas_log = {
             ticker: round(float(signal.proba_up), 6)
             for ticker, signal in sorted(boosting_signals.items())
@@ -547,29 +597,31 @@ class TradingBot:
             f"[NEWS CHECK] BOOSTING PROBAS: {json.dumps(boosting_probas_log, ensure_ascii=False)}"
         )
 
-        if not boosting_signals:
-            logger.warning("No boosting signals, falling back to technical analysis")
-            signals = await self.signal_agent.generate_signals(candidates)
-            decisions = self.judge.batch_decide(candidates, signals)
-        else:
-            tickers = [c.ticker for c in candidates if c.ticker in boosting_signals]
-            current_prices = await self.moex_client.get_current_prices(tickers)
-            prices_float = {k: float(v) for k, v in current_prices.items()}
-            imoex_context = await self.moex_client.get_imoex_market_context()
-            if imoex_context:
-                logger.info(
-                    f"[NEWS CHECK] IMOEX CONTEXT: {json.dumps(imoex_context, ensure_ascii=False)}"
-                )
-            decisions = self.judge.batch_decide_with_llm(
-                candidates=candidates,
-                boosting_signals=boosting_signals,
-                current_prices=prices_float,
-                cash_rub=float(self.portfolio.cash),
-                open_positions=len(self.portfolio.positions),
-                market_context=imoex_context,
-                technical_signals=technical_signals,
+        imoex_context = await self.moex_client.get_imoex_market_context()
+        if imoex_context:
+            logger.info(
+                f"[NEWS CHECK] IMOEX CONTEXT: {json.dumps(imoex_context, ensure_ascii=False)}"
             )
+        decisions = self.judge.batch_decide_with_llm(
+            candidates=candidates,
+            boosting_signals=boosting_signals,
+            current_prices=prices_float,
+            cash_rub=float(self.portfolio.cash),
+            open_positions=len(self.portfolio.positions),
+            market_context=imoex_context,
+            technical_signals=technical_signals,
+        )
 
+        _n_buy = sum(1 for d in decisions if d.action == DecisionAction.BUY)
+        _n_sell = sum(1 for d in decisions if d.action == DecisionAction.SELL)
+        _n_hold = sum(1 for d in decisions if d.action == DecisionAction.HOLD)
+        logger.info(
+            "REBALANCE_FULL_CYCLE cycle_id=%s после_LLM BUY=%s SELL=%s HOLD=%s (решения только этого цикла)",
+            rebalance_cycle_id,
+            _n_buy,
+            _n_sell,
+            _n_hold,
+        )
         ranked_items: list[tuple[float, str, float, float, object]] = []
         for decision in decisions:
             if decision.action not in {DecisionAction.BUY, DecisionAction.SELL}:
@@ -632,9 +684,10 @@ class TradingBot:
             logger.warning("Selected decisions have zero score sum, skipping entries")
             return
 
+        allocatable_cash = await self._get_rebalance_allocatable_cash()
         logger.info(
             f"Rebalance selected {len(selected)} assets (target={target_positions}), "
-            f"initial allocatable cash={allocatable_cash}"
+            f"allocatable cash after analysis={allocatable_cash}"
         )
         for rank, (score, action, conf, proba_up, decision) in enumerate(selected, start=1):
             logger.info(

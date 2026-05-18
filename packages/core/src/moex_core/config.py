@@ -66,6 +66,8 @@ class ScheduleSettings(BaseSettings):
     rebalance_top_n: int = 3
     rebalance_max_shorts: int = 2
     rebalance_cash_buffer_rub: Decimal = Decimal("100")
+    # If false (recommended for 2–3d cadence): longs only from real LLM BUY; no SELL→BUY synthetic long.
+    rebalance_allow_promoted_long: bool = False
 
 
 class DataSettings(BaseSettings):
