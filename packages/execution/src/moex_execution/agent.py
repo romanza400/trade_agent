@@ -227,21 +227,26 @@ class ExecutionAgent:
         position: Position,
         portfolio: PortfolioState,
         reason: str = "manual",
+        *,
+        max_close_legs: int = 25,
+        leg_pause_seconds: float = 0.5,
     ) -> Optional[Trade]:
         """
         Close an existing position (long via SELL, short via BUY-to-cover).
-        Дожимает остаток по данным брокера — после частичного исполнения или лага API.
+
+        По умолчанию — несколько попыток по факту остатка на брокере.
+        Для flatten задавайте ``max_close_legs=1``: один рыночный объём на тикер за вызов
+        (дожим делает внешний цикл по раундам / параллельный flatten в main).
         """
         ticker = position.ticker
         close_action: Optional[DecisionAction] = None
         last_trade: Optional[Trade] = None
-        max_close_legs = 25
 
         if not await self._broker.is_market_open():
             logger.warning(f"Market is closed, cannot close position for {ticker}")
             return None
 
-        for leg in range(max_close_legs):
+        for leg in range(max(1, max_close_legs)):
             broker_snap = await self._broker.get_positions()
             q = broker_snap.get(ticker)
             if q is None or int(q) == 0:
@@ -303,7 +308,8 @@ class ExecutionAgent:
                 f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
             )
 
-            await asyncio.sleep(0.5)
+            if leg_pause_seconds > 0:
+                await asyncio.sleep(leg_pause_seconds)
 
         if last_trade is not None:
             logger.info(

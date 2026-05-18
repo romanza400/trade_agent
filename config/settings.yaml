@@ -3,7 +3,8 @@
 
 # Broker configuration
 # Supported brokers: "paper" (simulation), "arenago" (test environment)
-# Environment variables required for Arenago: ARENAGO_API_TOKEN
+# Environment variables for Arenago: ARENAGO_API_TOKEN;
+# optional: ARENAGO_SUBMIT_QUANTITY_IN_LOTS (default true), ARENAGO_POSITIONS_IN_LOTS
 broker:
   type: "arenago"                    # "paper" for simulation, "arenago" for test trading
   portfolio_name: "YA_week"          # Portfolio/bot name for Arenago API

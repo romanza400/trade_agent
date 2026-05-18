@@ -299,7 +299,12 @@ class TradingBot:
             rebalance_cycle_id,
             bool(self.settings.schedule.rebalance_allow_promoted_long),
         )
-        await self._flatten_broker_positions_at_cycle_start()
+        flat_ok = await self._flatten_broker_positions_at_cycle_start()
+        if not flat_ok:
+            logger.warning(
+                "Flatten не довёл брокер до ноля — скрининг и LLM всё равно выполняем; "
+                "новые входы (взвешенные заявки) в конце цикла будут пропущены"
+            )
         # Синхронизация cash с брокером после flatten; расчёт долей — после полного анализа ниже.
         await self._get_rebalance_allocatable_cash()
 
@@ -383,24 +388,56 @@ class TradingBot:
             buy_ranked, sell_ranked, target_positions, max_shorts
         )
 
+        ranked_work: list[tuple[float, str, float, float, object]] = list(buy_ranked) + list(
+            sell_ranked
+        )
+        ranked_work.sort(key=lambda x: x[0], reverse=True)
+
+        legacy_snapshot = {
+            k: int(v)
+            for k, v in (await self.executor.sync_positions_with_broker()).items()
+            if int(v) != 0
+        }
+        if legacy_snapshot:
+            logger.warning(
+                "REBALANCE хвосты на брокере перед набором (до %s ног): %s — "
+                "если LLM снова в ту же сторону, тикер берём в слот и докупаем/дооткрываем по весу; "
+                "если в противоположную — переворот перед входом (reconcile)",
+                target_positions,
+                legacy_snapshot,
+            )
+
         selected: list[tuple[float, str, float, float, object]] = []
         shorts_selected = 0
-
-        # Prefer longs first.
-        for item in buy_ranked:
-            selected.append(item)
+        seen_tickers: set[str] = set()
+        for item in ranked_work:
             if len(selected) >= target_positions:
                 break
+            _score, _action_str, _conf, _proba_up, decision = item
+            t = decision.ticker
+            if t in seen_tickers:
+                continue
+            if decision.action == DecisionAction.SELL and shorts_selected >= max_shorts:
+                continue
+            q = int(legacy_snapshot.get(t, 0))
+            if q != 0:
+                if decision.action == DecisionAction.BUY and q > 0:
+                    logger.info(
+                        "REBALANCE %s: хвост лонг %s + сигнал BUY — слот берём, докупка по весу",
+                        t,
+                        q,
+                    )
+                elif decision.action == DecisionAction.SELL and q < 0:
+                    logger.info(
+                        "REBALANCE %s: хвост шорт %s + сигнал SHORT — слот берём, дооткрытие по весу",
+                        t,
+                        abs(q),
+                    )
 
-        # If not enough longs, optionally add short(s) up to max_shorts.
-        if len(selected) < target_positions and max_shorts > 0:
-            for item in sell_ranked:
-                if shorts_selected >= max_shorts:
-                    break
-                selected.append(item)
+            selected.append(item)
+            seen_tickers.add(t)
+            if decision.action == DecisionAction.SELL:
                 shorts_selected += 1
-                if len(selected) >= target_positions:
-                    break
 
         if not selected:
             logger.warning("No decisions selected after BUY/SELL selection rules")
@@ -426,6 +463,15 @@ class TradingBot:
                 f"REBALANCE rank #{rank} {decision.ticker}: action={action} "
                 f"score={score:.4f} conf={conf:.4f} proba_up={proba_up:.4f}"
             )
+
+        if not flat_ok:
+            logger.error(
+                "REBALANCE_SKIP_ENTRIES: брокер не в нуле после flatten — "
+                "новые заявки не отправляем (хвосты + top_n дали бы переполнение портфеля)"
+            )
+            self.portfolio.timestamp = datetime.now()
+            self.db.save_portfolio_snapshot(self.portfolio)
+            return
 
         # Refresh broker cash before each leg so margin/commission matches Arenago after prior fills.
         for leg_idx, (score, action, _conf, _proba_up, decision) in enumerate(selected):
@@ -478,11 +524,46 @@ class TradingBot:
         )
         return allocatable
 
-    async def _flatten_broker_positions_at_cycle_start(self) -> None:
-        """Fetch broker positions and close everything at cycle start."""
+    async def _flatten_broker_positions_at_cycle_start(self) -> bool:
+        """
+        Закрыть все позиции у брокера в начале цикла.
+
+        Returns:
+            True если после всех раундов на брокере нет открытых позиций.
+            False если остались позиции — см. REBALANCE_SKIP_ENTRIES в цикле
+            (новые заявки не ставим, скрининг/LLM не отменяются).
+        """
         logger.info("Rebalance step 0: Fetching broker positions for full flatten")
         now_utc = datetime.now(timezone.utc)
-        max_flatten_rounds = 3
+        max_flatten_rounds = 8
+        settle_after_parallel_sec = 2.5
+
+        async def _flatten_one_ticker_flat_shot(ticker: str, qty: int) -> None:
+            current_price = await self.moex_client.get_current_price(ticker)
+            if current_price is None:
+                logger.warning(f"Skip flatten for {ticker}: no current price")
+                return
+            synthetic_position = Position(
+                ticker=ticker,
+                shares=qty,
+                entry_price=current_price,
+                entry_time=now_utc,
+                current_price=current_price,
+                stop_loss_price=current_price,
+                take_profit_price=current_price,
+            )
+            trade = await self.executor.close_position(
+                synthetic_position,
+                self.portfolio,
+                reason="cycle-flatten-start",
+                max_close_legs=1,
+                leg_pause_seconds=0.0,
+            )
+            if not trade:
+                logger.warning(f"Failed flatten (1 shot) {ticker} x{qty}")
+                return
+            logger.info(f"Flatten 1-shot {ticker} x{qty} at cycle start")
+
         for flatten_round in range(max_flatten_rounds):
             broker_positions = await self.executor.sync_positions_with_broker()
             non_zero_positions = {
@@ -492,7 +573,7 @@ class TradingBot:
                 if flatten_round == 0:
                     logger.info("No broker positions to flatten")
                 self.portfolio.positions = []
-                return
+                return True
 
             if flatten_round:
                 logger.info(
@@ -500,31 +581,26 @@ class TradingBot:
                     f"{len(non_zero_positions)} positions still open"
                 )
             else:
-                logger.info(f"Flattening {len(non_zero_positions)} broker positions at cycle start")
+                logger.info(
+                    f"Flattening {len(non_zero_positions)} broker positions "
+                    f"(parallel, 1 market close per ticker per round)"
+                )
 
-            for ticker, qty in non_zero_positions.items():
-                current_price = await self.moex_client.get_current_price(ticker)
-                if current_price is None:
-                    logger.warning(f"Skip flatten for {ticker}: no current price")
-                    continue
-                synthetic_position = Position(
-                    ticker=ticker,
-                    shares=qty,
-                    entry_price=current_price,
-                    entry_time=now_utc,
-                    current_price=current_price,
-                    stop_loss_price=current_price,
-                    take_profit_price=current_price,
-                )
-                trade = await self.executor.close_position(
-                    synthetic_position,
-                    self.portfolio,
-                    reason="cycle-flatten-start",
-                )
-                if not trade:
-                    logger.warning(f"Failed to flatten {ticker} x{qty}")
-                    continue
-                logger.info(f"Flattened {ticker} x{qty} at cycle start")
+            results = await asyncio.gather(
+                *[
+                    _flatten_one_ticker_flat_shot(ticker, qty)
+                    for ticker, qty in non_zero_positions.items()
+                ],
+                return_exceptions=True,
+            )
+            for ticker, res in zip(non_zero_positions.keys(), results):
+                if isinstance(res, BaseException):
+                    logger.error(
+                        f"Flatten task failed for {ticker}: {res}",
+                        exc_info=(type(res), res, res.__traceback__),
+                    )
+
+            await asyncio.sleep(settle_after_parallel_sec)
 
             # Re-sync local state with broker after flatten attempt.
             refreshed_positions = await self.executor.sync_positions_with_broker()
@@ -548,16 +624,91 @@ class TradingBot:
                     )
                 )
             if not self.portfolio.positions:
-                return
+                return True
 
         logger.warning(
             f"After flatten ({max_flatten_rounds} rounds), "
             f"{len(self.portfolio.positions)} positions still open at broker"
         )
+        return False
+
+    async def _refresh_local_positions_from_broker(self) -> None:
+        """Выровнять self.portfolio.positions по снимку брокера (для лимитов и учёта хвостов)."""
+        now_utc = datetime.now(timezone.utc)
+        snap = await self.executor.sync_positions_with_broker()
+        self.portfolio.positions = []
+        for ticker, raw_q in snap.items():
+            sh = int(raw_q)
+            if sh == 0:
+                continue
+            px = await self.moex_client.get_current_price(ticker)
+            if px is None:
+                continue
+            self.portfolio.positions.append(
+                Position(
+                    ticker=ticker,
+                    shares=sh,
+                    entry_price=px,
+                    entry_time=now_utc,
+                    current_price=px,
+                    stop_loss_price=px,
+                    take_profit_price=px,
+                )
+            )
+
+    async def _reconcile_opposite_before_weighted_open(self, decision: TradeDecision) -> None:
+        """Перед взвешенным входом закрыть хвост противоположного знака по тому же тикеру."""
+        snap = await self.executor.sync_positions_with_broker()
+        t = decision.ticker
+        q = int(snap.get(t, 0))
+        if q == 0:
+            return
+        now_utc = datetime.now(timezone.utc)
+        px = await self.moex_client.get_current_price(t)
+        if px is None:
+            logger.warning(f"REBALANCE reconcile: нет цены для {t}, пропуск переворота")
+            return
+        if decision.action == DecisionAction.BUY and q < 0:
+            logger.info(
+                "REBALANCE reconcile: закрываем шорт %s x%s перед лонгом", t, abs(q)
+            )
+            synthetic = Position(
+                ticker=t,
+                shares=q,
+                entry_price=px,
+                entry_time=now_utc,
+                current_price=px,
+                stop_loss_price=px,
+                take_profit_price=px,
+            )
+            await self.executor.close_position(
+                synthetic,
+                self.portfolio,
+                reason="rebalance-flip-to-long",
+            )
+            await self._refresh_local_positions_from_broker()
+        elif decision.action == DecisionAction.SELL and q > 0:
+            logger.info("REBALANCE reconcile: закрываем лонг %s x%s перед шортом", t, q)
+            synthetic = Position(
+                ticker=t,
+                shares=q,
+                entry_price=px,
+                entry_time=now_utc,
+                current_price=px,
+                stop_loss_price=px,
+                take_profit_price=px,
+            )
+            await self.executor.close_position(
+                synthetic,
+                self.portfolio,
+                reason="rebalance-flip-to-short",
+            )
+            await self._refresh_local_positions_from_broker()
 
     async def _open_weighted_position(self, decision, target_rub: Decimal) -> None:
         """Open weighted long/short position by target notional."""
         ticker = decision.ticker
+        await self._reconcile_opposite_before_weighted_open(decision)
         is_short = decision.action == DecisionAction.SELL
         if is_short:
             open_shorts = sum(1 for p in self.portfolio.positions if p.shares < 0)
@@ -588,25 +739,23 @@ class TradingBot:
             trade = await self.executor.execute_short(decision, self.portfolio)
             if not trade:
                 return
-            position = self.executor.create_position(trade)
-            self.portfolio.positions.append(position)
-            self.portfolio.cash += (trade.price * trade.shares - trade.commission)
             logger.info(
                 f"Opened weighted short: {ticker} x{trade.shares} @ {trade.price} "
                 f"(target={target_rub})"
             )
+            await self._get_rebalance_allocatable_cash()
+            await self._refresh_local_positions_from_broker()
             return
 
         trade = await self.executor.execute_buy(decision, self.portfolio)
         if not trade:
             return
-        position = self.executor.create_position(trade)
-        self.portfolio.positions.append(position)
-        self.portfolio.cash -= (trade.price * trade.shares + trade.commission)
         logger.info(
             f"Opened weighted long: {ticker} x{trade.shares} @ {trade.price} "
             f"(target={target_rub})"
         )
+        await self._get_rebalance_allocatable_cash()
+        await self._refresh_local_positions_from_broker()
 
     def _calculate_weighted_shares(
         self,
