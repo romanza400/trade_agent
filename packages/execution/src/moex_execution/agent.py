@@ -1,5 +1,6 @@
 """Execution Agent - places orders and manages trade lifecycle."""
 
+import asyncio
 import logging
 from decimal import Decimal
 from typing import Optional
@@ -229,64 +230,87 @@ class ExecutionAgent:
     ) -> Optional[Trade]:
         """
         Close an existing position (long via SELL, short via BUY-to-cover).
+        Дожимает остаток по данным брокера — после частичного исполнения или лага API.
         """
         ticker = position.ticker
-        shares = abs(position.shares)
-        side = OrderSide.SELL if position.shares > 0 else OrderSide.BUY
-        close_action = (
-            DecisionAction.SELL if side == OrderSide.SELL else DecisionAction.BUY
-        )
+        close_action: Optional[DecisionAction] = None
+        last_trade: Optional[Trade] = None
+        max_close_legs = 25
 
         if not await self._broker.is_market_open():
             logger.warning(f"Market is closed, cannot close position for {ticker}")
             return None
 
-        logger.info(
-            f"Placing CLOSE order: {ticker} x{shares} side={side.value.upper()} "
-            f"(reason: {reason})"
-        )
-        result = await self._broker.place_market_order(
-            ticker=ticker,
-            side=side,
-            shares=shares,
-        )
-        if not result.is_filled:
-            logger.error(
-                f"Close order failed for {ticker}: {result.status.value} - {result.message}"
+        for leg in range(max_close_legs):
+            broker_snap = await self._broker.get_positions()
+            q = broker_snap.get(ticker)
+            if q is None or int(q) == 0:
+                if leg == 0:
+                    logger.info(f"No broker position for {ticker}, skip close")
+                break
+            q = int(q)
+            shares = abs(q)
+            side = OrderSide.SELL if q > 0 else OrderSide.BUY
+            close_action = (
+                DecisionAction.SELL if side == OrderSide.SELL else DecisionAction.BUY
             )
-            return None
 
-        entry_value = position.entry_price * Decimal(shares)
-        exit_value = result.average_price * Decimal(result.filled_shares)
-        entry_commission = self.risk_manager.calculate_commission(entry_value)
-        total_commission = entry_commission + result.commission
-        if position.shares > 0:
-            realized_pnl = (exit_value - entry_value) - total_commission
-        else:
-            realized_pnl = (entry_value - exit_value) - total_commission
+            logger.info(
+                f"Placing CLOSE order (leg {leg + 1}/{max_close_legs}): {ticker} "
+                f"x{shares} side={side.value.upper()} (reason: {reason})"
+            )
+            result = await self._broker.place_market_order(
+                ticker=ticker,
+                side=side,
+                shares=shares,
+                closing_position=True,
+            )
+            if not result.is_filled or result.filled_shares <= 0:
+                logger.error(
+                    f"Close order failed for {ticker}: {result.status.value} - {result.message}"
+                )
+                break
 
-        trade = Trade(
-            ticker=ticker,
-            action=close_action,
-            shares=result.filled_shares,
-            price=result.average_price,
-            timestamp=result.timestamp,
-            status=TradeStatus.CLOSED,
-            commission=result.commission,
-            order_id=result.order_id,
-            exit_price=result.average_price,
-            exit_time=result.timestamp,
-            realized_pnl=realized_pnl,
-            exit_reason=reason,
-        )
-        trade.id = self.db.save_trade(trade)
+            entry_value = position.entry_price * Decimal(shares)
+            exit_value = result.average_price * Decimal(result.filled_shares)
+            entry_commission = self.risk_manager.calculate_commission(entry_value)
+            total_commission = entry_commission + result.commission
+            if q > 0:
+                realized_pnl = (exit_value - entry_value) - total_commission
+            else:
+                realized_pnl = (entry_value - exit_value) - total_commission
 
-        pnl_str = f"+{realized_pnl:.2f}" if realized_pnl > 0 else f"{realized_pnl:.2f}"
-        logger.info(
-            f"CLOSED POSITION: {ticker} x{result.filled_shares} @ {result.average_price} "
-            f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
-        )
-        return trade
+            trade = Trade(
+                ticker=ticker,
+                action=close_action,
+                shares=result.filled_shares,
+                price=result.average_price,
+                timestamp=result.timestamp,
+                status=TradeStatus.CLOSED,
+                commission=result.commission,
+                order_id=result.order_id,
+                exit_price=result.average_price,
+                exit_time=result.timestamp,
+                realized_pnl=realized_pnl,
+                exit_reason=reason,
+            )
+            trade.id = self.db.save_trade(trade)
+            last_trade = trade
+
+            pnl_str = f"+{realized_pnl:.2f}" if realized_pnl > 0 else f"{realized_pnl:.2f}"
+            logger.info(
+                f"CLOSED LEG: {ticker} x{result.filled_shares} @ {result.average_price} "
+                f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
+            )
+
+            await asyncio.sleep(0.5)
+
+        if last_trade is not None:
+            logger.info(
+                f"CLOSED POSITION DONE: {ticker} last leg x{last_trade.shares} "
+                f"(reason: {reason})"
+            )
+        return last_trade
 
     async def execute_sell(
         self,

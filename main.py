@@ -481,70 +481,79 @@ class TradingBot:
     async def _flatten_broker_positions_at_cycle_start(self) -> None:
         """Fetch broker positions and close everything at cycle start."""
         logger.info("Rebalance step 0: Fetching broker positions for full flatten")
-        broker_positions = await self.executor.sync_positions_with_broker()
-        non_zero_positions = {
-            ticker: int(qty) for ticker, qty in broker_positions.items() if int(qty) != 0
-        }
-        if not non_zero_positions:
-            logger.info("No broker positions to flatten")
-            self.portfolio.positions = []
-            return
-
-        logger.info(f"Flattening {len(non_zero_positions)} broker positions at cycle start")
         now_utc = datetime.now(timezone.utc)
-        for ticker, qty in non_zero_positions.items():
-            current_price = await self.moex_client.get_current_price(ticker)
-            if current_price is None:
-                logger.warning(f"Skip flatten for {ticker}: no current price")
-                continue
-            synthetic_position = Position(
-                ticker=ticker,
-                shares=qty,
-                entry_price=current_price,
-                entry_time=now_utc,
-                current_price=current_price,
-                stop_loss_price=current_price,
-                take_profit_price=current_price,
-            )
-            trade = await self.executor.close_position(
-                synthetic_position,
-                self.portfolio,
-                reason="cycle-flatten-start",
-            )
-            if not trade:
-                logger.warning(f"Failed to flatten {ticker} x{qty}")
-                continue
-            if qty > 0:
-                self.portfolio.cash += (trade.price * trade.shares - trade.commission)
-            else:
-                self.portfolio.cash -= (trade.price * trade.shares + trade.commission)
-            logger.info(f"Flattened {ticker} x{qty} at cycle start")
+        max_flatten_rounds = 3
+        for flatten_round in range(max_flatten_rounds):
+            broker_positions = await self.executor.sync_positions_with_broker()
+            non_zero_positions = {
+                ticker: int(qty) for ticker, qty in broker_positions.items() if int(qty) != 0
+            }
+            if not non_zero_positions:
+                if flatten_round == 0:
+                    logger.info("No broker positions to flatten")
+                self.portfolio.positions = []
+                return
 
-        # Re-sync local state with broker after flatten attempt.
-        refreshed_positions = await self.executor.sync_positions_with_broker()
-        self.portfolio.positions = []
-        for ticker, qty in refreshed_positions.items():
-            shares = int(qty)
-            if shares == 0:
-                continue
-            current_price = await self.moex_client.get_current_price(ticker)
-            if current_price is None:
-                continue
-            self.portfolio.positions.append(
-                Position(
+            if flatten_round:
+                logger.info(
+                    f"Flatten round {flatten_round + 1}/{max_flatten_rounds}: "
+                    f"{len(non_zero_positions)} positions still open"
+                )
+            else:
+                logger.info(f"Flattening {len(non_zero_positions)} broker positions at cycle start")
+
+            for ticker, qty in non_zero_positions.items():
+                current_price = await self.moex_client.get_current_price(ticker)
+                if current_price is None:
+                    logger.warning(f"Skip flatten for {ticker}: no current price")
+                    continue
+                synthetic_position = Position(
                     ticker=ticker,
-                    shares=shares,
+                    shares=qty,
                     entry_price=current_price,
                     entry_time=now_utc,
                     current_price=current_price,
                     stop_loss_price=current_price,
                     take_profit_price=current_price,
                 )
-            )
-        if self.portfolio.positions:
-            logger.warning(
-                f"After flatten, {len(self.portfolio.positions)} positions still open at broker"
-            )
+                trade = await self.executor.close_position(
+                    synthetic_position,
+                    self.portfolio,
+                    reason="cycle-flatten-start",
+                )
+                if not trade:
+                    logger.warning(f"Failed to flatten {ticker} x{qty}")
+                    continue
+                logger.info(f"Flattened {ticker} x{qty} at cycle start")
+
+            # Re-sync local state with broker after flatten attempt.
+            refreshed_positions = await self.executor.sync_positions_with_broker()
+            self.portfolio.positions = []
+            for ticker, qty in refreshed_positions.items():
+                shares = int(qty)
+                if shares == 0:
+                    continue
+                current_price = await self.moex_client.get_current_price(ticker)
+                if current_price is None:
+                    continue
+                self.portfolio.positions.append(
+                    Position(
+                        ticker=ticker,
+                        shares=shares,
+                        entry_price=current_price,
+                        entry_time=now_utc,
+                        current_price=current_price,
+                        stop_loss_price=current_price,
+                        take_profit_price=current_price,
+                    )
+                )
+            if not self.portfolio.positions:
+                return
+
+        logger.warning(
+            f"After flatten ({max_flatten_rounds} rounds), "
+            f"{len(self.portfolio.positions)} positions still open at broker"
+        )
 
     async def _open_weighted_position(self, decision, target_rub: Decimal) -> None:
         """Open weighted long/short position by target notional."""
