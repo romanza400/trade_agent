@@ -58,7 +58,7 @@ schedule:
   cycle_interval_minutes: 60
   # Интервал между полными циклами (каждый цикл: закрыть всё у брокера → скринер → LLM → взвешенный вход).
   rebalance_day_pattern: [2, 3]  # Прод: через 2 дня, потом 3, по кругу (пока rebalance_test_interval_minutes = 0)
-  rebalance_test_interval_minutes: 6  # >0 — тест: пауза в минутах вместо day_pattern (на прод поставить 0)
+  rebalance_test_interval_minutes: 8  # >0 — тест: пауза в минутах вместо day_pattern (на прод поставить 0)
   rebalance_top_n: 3
   rebalance_max_shorts: 2
   rebalance_cash_buffer_rub: 100
@@ -108,7 +108,12 @@ news:
   llm_timeout_sec: 90
   news_days_back: 14           # Days of news to fetch
   news_limit: 30               # Max news items per ticker
-  min_confidence: 5            # 0-10 scale, below = skip
+  # 0-10. Решения LLM с confidence < min_confidence отбрасываются в HOLD.
+  # 3 = пропускаем «слабые» BUY/SELL в actionable, чтобы стабильно заполнять
+  # rebalance_top_n=3. Слабые сигналы всё равно уйдут в хвост ранга, особенно
+  # если бустинг с ними не согласен (новая формула штрафа). Раньше было 5 →
+  # цикл часто отбирал только 2 актива вместо 3.
+  min_confidence: 3
 
 # Logging
 log_level: "INFO"
