@@ -20,8 +20,29 @@ from moex_risk import RiskManager
 
 from .broker import (
     BaseBroker,
+    OrderResult,
     OrderSide,
+    OrderStatus,
     create_broker,
+)
+
+
+_MARGIN_REJECT_KEYWORDS: tuple[str, ...] = (
+    "margin",
+    "обеспеч",
+    "обеспеч.",
+    "недостат",
+    "не хватает",
+    "не достаточно",
+    "insufficient",
+    "not enough",
+    "cash",
+    "balance",
+    "лимит",
+    "limit",
+    "exceed",
+    "collateral",
+    "no funds",
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +106,120 @@ class ExecutionAgent:
         """Get the broker instance."""
         return self._broker
 
+    @staticmethod
+    def _is_margin_or_cash_reject(result: OrderResult) -> bool:
+        """
+        Detect rejections caused by insufficient margin / collateral / cash on the broker side.
+
+        Arenago и большинство тестовых брокеров отвечают свободным текстом в поле message
+        (например «insufficient margin», «недостаточно средств», «обеспечение», «cash»),
+        поэтому единственный надёжный способ — простая проверка по ключевым словам.
+        """
+        if result.status != OrderStatus.REJECTED:
+            return False
+        msg = (result.message or "").lower()
+        if not msg:
+            # Без сообщения трактуем reject консервативно как «возможно по марже»,
+            # чтобы цикл попробовал уменьшить размер и снова: см. требование REBALANCE доки.
+            return True
+        return any(k in msg for k in _MARGIN_REJECT_KEYWORDS)
+
+    async def _place_with_size_reduction_retry(
+        self,
+        *,
+        ticker: str,
+        side: OrderSide,
+        shares: int,
+        closing_position: bool = False,
+        max_attempts: int = 14,
+    ) -> Optional[OrderResult]:
+        """
+        Разместить рыночную заявку, и если брокер отказал по марже/обеспечению/кэшу — уменьшать
+        размер вдвое (по числу лотов) и повторять, пока заявка не пройдёт или пока размер
+        не упадёт ниже одного лота.
+
+        Используется во ВСЕХ исходящих заявках бота (открытие лонга/шорта и закрытие позиции),
+        чтобы гарантировать вход/выход даже при «впритык» по марже у Arenago.
+        Returns:
+            Последний OrderResult (FILLED или REJECTED). None — только если ``shares <= 0``.
+        """
+        if shares <= 0:
+            return None
+
+        lot_size = await self._broker.get_lot_size(ticker)
+        if lot_size <= 0:
+            lot_size = 1
+
+        current = int(shares)
+        last: Optional[OrderResult] = None
+        attempt = 0
+        while current > 0 and attempt < max_attempts:
+            attempt += 1
+            last = await self._broker.place_market_order(
+                ticker=ticker,
+                side=side,
+                shares=current,
+                closing_position=closing_position,
+            )
+            if last.is_filled:
+                if attempt > 1:
+                    logger.info(
+                        "[MARGIN-RETRY] %s %s filled on attempt %d: %d sh "
+                        "(initial requested %d sh, lot=%d)",
+                        ticker,
+                        side.value.upper(),
+                        attempt,
+                        last.filled_shares,
+                        shares,
+                        lot_size,
+                    )
+                return last
+
+            if not self._is_margin_or_cash_reject(last):
+                # Не маржинальный отказ (например, неизвестный тикер / HTTP / market_closed) —
+                # ретраить нельзя.
+                return last
+
+            lots = current // lot_size
+            if lots <= 1:
+                logger.warning(
+                    "[MARGIN-RETRY] %s %s: отказ при минимальном размере 1 лот (%d sh): %s",
+                    ticker,
+                    side.value.upper(),
+                    current,
+                    last.message,
+                )
+                return last
+
+            new_lots = max(1, lots // 2)
+            new_shares = new_lots * lot_size
+            if new_shares >= current:
+                new_shares = current - lot_size
+            logger.warning(
+                "[MARGIN-RETRY] %s %s rejected (%s); уменьшаем %d→%d sh "
+                "(лоты %d→%d, lot_size=%d), повторяем",
+                ticker,
+                side.value.upper(),
+                last.message,
+                current,
+                new_shares,
+                lots,
+                new_lots,
+                lot_size,
+            )
+            current = new_shares
+
+        if last is not None and not last.is_filled:
+            logger.warning(
+                "[MARGIN-RETRY] %s %s: исчерпаны попытки (%d), последний статус %s — %s",
+                ticker,
+                side.value.upper(),
+                attempt,
+                last.status.value,
+                last.message,
+            )
+        return last
+
     async def execute_buy(
         self,
         decision: TradeDecision,
@@ -136,17 +271,20 @@ class ExecutionAgent:
             logger.warning(f"Market is closed, cannot execute buy for {ticker}")
             return None
 
-        # Place order via broker
+        # Place order via broker (с авто-уменьшением размера на margin/cash reject)
         logger.info(f"Placing BUY order: {ticker} x{shares}")
-        result = await self._broker.place_market_order(
+        result = await self._place_with_size_reduction_retry(
             ticker=ticker,
             side=OrderSide.BUY,
             shares=shares,
+            closing_position=False,
         )
 
-        if not result.is_filled:
+        if result is None or not result.is_filled:
+            status_str = result.status.value if result is not None else "no-result"
+            message_str = result.message if result is not None else "shares<=0"
             logger.error(
-                f"BUY order failed for {ticker}: {result.status.value} - {result.message}"
+                f"BUY order failed for {ticker}: {status_str} - {message_str}"
             )
             return None
 
@@ -193,14 +331,19 @@ class ExecutionAgent:
             return None
 
         logger.info(f"Placing SHORT SELL order: {ticker} x{shares}")
-        result = await self._broker.place_market_order(
+        # Если брокер отказал по обеспечению (margin/collateral/cash) — авто-уменьшаем
+        # размер вдвое и пробуем снова, пока не получится или не дойдём до 1 лота.
+        result = await self._place_with_size_reduction_retry(
             ticker=ticker,
             side=OrderSide.SELL,
             shares=shares,
+            closing_position=False,
         )
-        if not result.is_filled:
+        if result is None or not result.is_filled:
+            status_str = result.status.value if result is not None else "no-result"
+            message_str = result.message if result is not None else "shares<=0"
             logger.error(
-                f"SHORT SELL failed for {ticker}: {result.status.value} - {result.message}"
+                f"SHORT SELL failed for {ticker}: {status_str} - {message_str}"
             )
             return None
 
@@ -235,8 +378,8 @@ class ExecutionAgent:
         Close an existing position (long via SELL, short via BUY-to-cover).
 
         По умолчанию — несколько попыток по факту остатка на брокере.
-        Для flatten задавайте ``max_close_legs=1``: один рыночный объём на тикер за вызов
-        (дожим делает внешний цикл по раундам / параллельный flatten в main).
+        Для cycle-flatten в ``main`` задаётся ``max_close_legs`` > 1: иначе после клипа
+        по лотам хвост (< лота) не продаётся в том же проходе (Arenago: две заявки подряд).
         """
         ticker = position.ticker
         close_action: Optional[DecisionAction] = None
@@ -264,15 +407,19 @@ class ExecutionAgent:
                 f"Placing CLOSE order (leg {leg + 1}/{max_close_legs}): {ticker} "
                 f"x{shares} side={side.value.upper()} (reason: {reason})"
             )
-            result = await self._broker.place_market_order(
+            # При закрытии шорта BUY-to-cover тоже может упасть «по обеспечению» —
+            # используем retry с уменьшением размера.
+            result = await self._place_with_size_reduction_retry(
                 ticker=ticker,
                 side=side,
                 shares=shares,
                 closing_position=True,
             )
-            if not result.is_filled or result.filled_shares <= 0:
+            if result is None or not result.is_filled or result.filled_shares <= 0:
+                status_str = result.status.value if result is not None else "no-result"
+                message_str = result.message if result is not None else "shares<=0"
                 logger.error(
-                    f"Close order failed for {ticker}: {result.status.value} - {result.message}"
+                    f"Close order failed for {ticker}: {status_str} - {message_str}"
                 )
                 break
 

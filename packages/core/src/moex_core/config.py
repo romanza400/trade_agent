@@ -71,6 +71,13 @@ class ScheduleSettings(BaseSettings):
     rebalance_cash_buffer_rub: Decimal = Decimal("100")
     # If false (recommended for 2–3d cadence): longs only from real LLM BUY; no SELL→BUY synthetic long.
     rebalance_allow_promoted_long: bool = False
+    # Жёсткий дедлайн полной ликвидации портфеля (ISO 8601 с TZ, например "2026-06-10T14:00:00+03:00").
+    # По достижении этого момента бот:
+    #   1) не открывает НОВЫЕ позиции,
+    #   2) запускает строгий flatten до нуля у брокера (повтор раундов + margin-retry),
+    #   3) завершает работу.
+    # Пустая строка / None — дедлайн отключён.
+    final_liquidation_at: Optional[str] = None
 
 
 class DataSettings(BaseSettings):

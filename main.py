@@ -304,6 +304,14 @@ class TradingBot:
             logger.warning(
                 "Flatten не довёл брокер до ноля — цикл продолжаем; хвосты учитыются в слотах и reconcile"
             )
+        # Если пока flat'или достигли дедлайна полной ликвидации — НЕ открываем новые позиции.
+        if self._is_past_final_liquidation():
+            logger.warning(
+                "Дедлайн final_liquidation_at достигнут после flatten — "
+                "новые позиции не открываем, запускаем финальную ликвидацию"
+            )
+            await self._perform_final_liquidation()
+            return
         # Синхронизация cash с брокером после flatten; расчёт долей — после полного анализа ниже.
         await self._get_rebalance_allocatable_cash()
 
@@ -465,6 +473,13 @@ class TradingBot:
 
         # Refresh broker cash before each leg so margin/commission matches Arenago after prior fills.
         for leg_idx, (score, action, _conf, _proba_up, decision) in enumerate(selected):
+            if self._is_past_final_liquidation():
+                logger.warning(
+                    "Дедлайн final_liquidation_at достигнут внутри цикла — "
+                    "не открываем оставшиеся ноги (с этой #%s)",
+                    leg_idx + 1,
+                )
+                break
             rem_scores = sum(item[0] for item in selected[leg_idx:])
             if rem_scores <= 0:
                 break
@@ -514,18 +529,31 @@ class TradingBot:
         )
         return allocatable
 
-    async def _flatten_broker_positions_at_cycle_start(self) -> bool:
+    async def _flatten_broker_positions_at_cycle_start(
+        self,
+        *,
+        max_flatten_rounds: int = 8,
+        settle_after_parallel_sec: float = 2.5,
+        flatten_max_close_legs: int = 25,
+        log_prefix: str = "Rebalance step 0",
+    ) -> bool:
         """
         Закрыть все позиции у брокера в начале цикла.
+
+        Args:
+            max_flatten_rounds: верхняя граница раундов flatten (для финальной ликвидации
+                передаётся существенно больше, чтобы добиться нуля у брокера наверняка).
+            settle_after_parallel_sec: пауза перед повторным sync_positions после раунда.
+            flatten_max_close_legs: сколько раз close_position может повторить заявку
+                в одном раунде по одному тикеру (Arenago режет на «целые лоты» + хвост).
+            log_prefix: префикс в логах (отличает обычный flatten от финальной ликвидации).
 
         Returns:
             True если после всех раундов на брокере нет открытых позиций.
             False если остались позиции (логируется в цикле; взвешенный вход не блокируется).
         """
-        logger.info("Rebalance step 0: Fetching broker positions for full flatten")
+        logger.info(f"{log_prefix}: Fetching broker positions for full flatten")
         now_utc = datetime.now(timezone.utc)
-        max_flatten_rounds = 8
-        settle_after_parallel_sec = 2.5
 
         async def _flatten_one_ticker_flat_shot(ticker: str, qty: int) -> None:
             current_price = await self.moex_client.get_current_price(ticker)
@@ -545,8 +573,8 @@ class TradingBot:
                 synthetic_position,
                 self.portfolio,
                 reason="cycle-flatten-start",
-                max_close_legs=1,
-                leg_pause_seconds=0.0,
+                max_close_legs=flatten_max_close_legs,
+                leg_pause_seconds=0.35,
             )
             if not trade:
                 logger.warning(f"Failed flatten (1 shot) {ticker} x{qty}")
@@ -620,6 +648,85 @@ class TradingBot:
             f"{len(self.portfolio.positions)} positions still open at broker"
         )
         return False
+
+    # ------------------------------------------------------------------
+    # Final-liquidation deadline (e.g. 10 июня 14:00 МСК — полная продажа)
+    # ------------------------------------------------------------------
+
+    def _final_liquidation_dt(self) -> Optional[datetime]:
+        """Распарсить ``schedule.final_liquidation_at`` из конфига в TZ-aware datetime."""
+        raw = getattr(self.settings.schedule, "final_liquidation_at", None)
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            logger.warning(
+                "Invalid schedule.final_liquidation_at=%r (ожидается ISO 8601 c TZ, "
+                "например '2026-06-10T14:00:00+03:00') — дедлайн игнорируется",
+                raw,
+            )
+            return None
+        if dt.tzinfo is None:
+            # Без TZ — трактуем как локальную TZ хоста, чтобы не молча уйти в UTC.
+            dt = dt.astimezone()
+        return dt
+
+    def _is_past_final_liquidation(self) -> bool:
+        """True, если текущее время уже на/после дедлайна полной ликвидации."""
+        dl = self._final_liquidation_dt()
+        if dl is None:
+            return False
+        return datetime.now(timezone.utc) >= dl.astimezone(timezone.utc)
+
+    async def _perform_final_liquidation(self) -> None:
+        """
+        Жёстко продать ВСЁ у брокера в ноль и завершить работу.
+
+        Используется при достижении ``schedule.final_liquidation_at``:
+          * раундов flatten — много (до 100), чтобы добиться нуля даже при «впритык» по марже;
+          * каждая заявка проходит через ``_place_with_size_reduction_retry`` в ExecutionAgent —
+            при отказе по обеспечению/кэшу размер уменьшается вдвое и снова, пока не пройдёт.
+        """
+        dl = self._final_liquidation_dt()
+        logger.info(LOG_SEPARATOR)
+        logger.info(
+            "FINAL LIQUIDATION reached deadline=%s — закрываем ВСЕ позиции у брокера в ноль",
+            dl.isoformat() if dl else "<n/a>",
+        )
+        logger.info(LOG_SEPARATOR)
+
+        attempts = 0
+        max_outer_attempts = 6
+        while attempts < max_outer_attempts:
+            attempts += 1
+            ok = await self._flatten_broker_positions_at_cycle_start(
+                max_flatten_rounds=100,
+                settle_after_parallel_sec=3.0,
+                flatten_max_close_legs=50,
+                log_prefix=f"FINAL LIQUIDATION attempt {attempts}/{max_outer_attempts}",
+            )
+            if ok:
+                logger.info("FINAL LIQUIDATION: все позиции у брокера = 0")
+                break
+            logger.warning(
+                "FINAL LIQUIDATION attempt %s: хвосты остались, повторяем raw-flatten",
+                attempts,
+            )
+            await asyncio.sleep(5.0)
+        else:
+            remaining = await self.executor.sync_positions_with_broker()
+            tails = {t: int(q) for t, q in remaining.items() if int(q) != 0}
+            logger.error(
+                "FINAL LIQUIDATION: после %s полных проходов остались позиции у брокера: %s — "
+                "вмешательство вручную",
+                max_outer_attempts,
+                tails,
+            )
+
+        self.portfolio.timestamp = datetime.now()
+        self.db.save_portfolio_snapshot(self.portfolio)
+        self.request_shutdown()
 
     async def _refresh_local_positions_from_broker(self) -> None:
         """Выровнять self.portfolio.positions по снимку брокера (для лимитов и учёта хвостов)."""
@@ -830,6 +937,7 @@ class TradingBot:
         """Run the trading bot continuously."""
         self._running = True
         await self.initialize()
+        liq_dt = self._final_liquidation_dt()
         logger.info(
             "Bot running: each cycle flattens broker, then LLM + weighted entries — "
             f"top_n={self.settings.schedule.rebalance_top_n}, "
@@ -837,9 +945,19 @@ class TradingBot:
             f"day_pattern={self.settings.schedule.rebalance_day_pattern}, "
             f"test_interval_min={self.settings.schedule.rebalance_test_interval_minutes} "
             "(if >0, overrides day_pattern)"
+            + (
+                f" | final_liquidation_at={liq_dt.isoformat()}"
+                if liq_dt is not None
+                else " | final_liquidation_at=<disabled>"
+            )
         )
         while self._running:
             try:
+                # 1) Жёсткий дедлайн полной ликвидации — приоритет выше окна торгов.
+                if self._is_past_final_liquidation():
+                    await self._perform_final_liquidation()
+                    break
+
                 now_local = datetime.now().astimezone()
                 if not self._is_within_market_window(now_local):
                     next_start = self._next_market_window_start(now_local)
@@ -847,6 +965,8 @@ class TradingBot:
                         60,
                         int((next_start - now_local).total_seconds())
                     )
+                    # Если дедлайн ликвидации ближе — просыпаемся к нему, чтобы успеть продать.
+                    wait_seconds = self._clamp_sleep_to_final_liquidation(wait_seconds)
                     logger.info(
                         f"Outside market window at {now_local.isoformat()}; "
                         f"waiting until {next_start.isoformat()} ({wait_seconds}s)"
@@ -862,7 +982,14 @@ class TradingBot:
                     continue
 
                 await self.run_cycle()
+
+                # 2) После цикла снова проверяем дедлайн (мог наступить за время цикла).
+                if self._is_past_final_liquidation():
+                    await self._perform_final_liquidation()
+                    break
+
                 timeout_seconds = self._next_cycle_timeout_seconds()
+                timeout_seconds = self._clamp_sleep_to_final_liquidation(timeout_seconds)
                 logger.info(f"Next cycle in {timeout_seconds} seconds")
                 # Wait for next cycle or shutdown
                 try:
@@ -886,6 +1013,32 @@ class TradingBot:
                 await asyncio.sleep(60)
         
         await self.shutdown()
+
+    def _clamp_sleep_to_final_liquidation(self, seconds: int) -> int:
+        """
+        Сжать паузу так, чтобы бот проснулся не позже дедлайна полной ликвидации.
+
+        Возвращает не менее 30 секунд (чтобы не было busy-loop), даже если дедлайн уже близок:
+        проверка `_is_past_final_liquidation` в начале следующей итерации сразу даст True и
+        запустит финальную ликвидацию.
+        """
+        dl = self._final_liquidation_dt()
+        if dl is None:
+            return seconds
+        now_utc = datetime.now(timezone.utc)
+        secs_to_dl = (dl.astimezone(timezone.utc) - now_utc).total_seconds()
+        if secs_to_dl <= 0:
+            return 30
+        clamped = min(seconds, int(secs_to_dl))
+        if clamped < seconds:
+            logger.info(
+                "Сжимаем паузу до дедлайна final_liquidation_at: %s s → %s s "
+                "(до дедлайна %s)",
+                seconds,
+                max(30, clamped),
+                dl.isoformat(),
+            )
+        return max(30, clamped)
     
     async def shutdown(self) -> None:
         """Gracefully shutdown the bot."""
