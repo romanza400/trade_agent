@@ -205,16 +205,71 @@ class TradingBot:
             f"Drawdown: {self.portfolio.drawdown_pct:.2f}%"
         )
 
+    def _hybrid_score(
+        self,
+        *,
+        action: DecisionAction,
+        conf: float,
+        proba_up: float,
+    ) -> tuple[float, float]:
+        """
+        Гибридный score LLM × Boosting со штрафом за противоречие и бонусом за согласие.
+
+        Формула:
+            ml_signed = (proba_up - 0.5) * 2      # для BUY, ∈ [-1, +1]
+                      = (0.5 - proba_up) * 2      # для SELL
+            score_raw = w_llm * conf
+                      + w_boost * ml_signed                  # ЗНАКОВЫЙ вклад — штраф при противоречии
+                      + w_agree * conf * max(0, ml_signed)   # БОНУС только при согласии
+            score     = max(0, score_raw)                    # clamp ≥ 0 (для аллокации по долям)
+
+        Returns:
+            (score, ml_signed). ml_signed возвращается отдельно для логирования
+            метки AGREE/DISAGREE и для дебага.
+        """
+        sched = self.settings.schedule
+        w_llm = float(getattr(sched, "score_llm_weight", 0.6))
+        w_boost = float(getattr(sched, "score_boost_weight", 0.4))
+        w_agree = float(getattr(sched, "score_agreement_bonus", 0.2))
+
+        if action == DecisionAction.BUY:
+            ml_signed = (proba_up - 0.5) * 2.0
+        else:  # SELL
+            ml_signed = (0.5 - proba_up) * 2.0
+        ml_signed = max(-1.0, min(1.0, ml_signed))
+
+        conf_c = max(0.0, min(1.0, conf))
+        score_raw = (
+            w_llm * conf_c
+            + w_boost * ml_signed
+            + w_agree * conf_c * max(0.0, ml_signed)
+        )
+        return max(0.0, score_raw), ml_signed
+
     @staticmethod
+    def _agreement_label(ml_signed: float) -> str:
+        """Человеко-читаемая метка согласия бустинга с направлением LLM (для логов REBALANCE rank)."""
+        if ml_signed >= 0.50:
+            return "STRONG_AGREE"
+        if ml_signed >= 0.10:
+            return "AGREE"
+        if ml_signed >= -0.10:
+            return "NEUTRAL"
+        if ml_signed >= -0.50:
+            return "DISAGREE"
+        return "STRONG_DISAGREE"
+
     def _rebalance_ranked_item_as_buy(
+        self,
         item: tuple[float, str, float, float, TradeDecision],
         *,
         old_short_score: float,
     ) -> tuple[float, str, float, float, TradeDecision]:
         """Build ranked tuple as BUY with hybrid score recomputed for long side."""
         _score_sell, _action, conf, proba_up, decision = item
-        ml_strength = max(0.0, (proba_up - 0.5) * 2.0)
-        new_score = 0.6 * conf + 0.4 * ml_strength
+        new_score, _ml_signed = self._hybrid_score(
+            action=DecisionAction.BUY, conf=conf, proba_up=proba_up
+        )
         new_decision = decision.model_copy(
             update={
                 "action": DecisionAction.BUY,
@@ -373,11 +428,20 @@ class TradingBot:
             signal = boosting_signals.get(decision.ticker) if boosting_signals else None
             proba_up = float(getattr(signal, "proba_up", 0.5))
             conf = max(0.0, min(1.0, float(decision.confidence)))
-            if decision.action == DecisionAction.BUY:
-                ml_strength = max(0.0, (proba_up - 0.5) * 2.0)
-            else:
-                ml_strength = max(0.0, (0.5 - proba_up) * 2.0)
-            score = 0.6 * conf + 0.4 * ml_strength
+            score, ml_signed = self._hybrid_score(
+                action=decision.action, conf=conf, proba_up=proba_up
+            )
+            logger.info(
+                "REBALANCE score %s action=%s conf=%.4f proba_up=%.4f "
+                "ml_signed=%+.3f [%s] → score=%.4f",
+                decision.ticker,
+                decision.action.value,
+                conf,
+                proba_up,
+                ml_signed,
+                self._agreement_label(ml_signed),
+                score,
+            )
             ranked_items.append((score, decision.action.value, conf, proba_up, decision))
 
         ranked_items.sort(key=lambda item: item[0], reverse=True)
@@ -466,9 +530,16 @@ class TradingBot:
             f"allocatable cash after analysis={allocatable_cash}"
         )
         for rank, (score, action, conf, proba_up, decision) in enumerate(selected, start=1):
+            ml_signed = (
+                (proba_up - 0.5) * 2.0
+                if action == DecisionAction.BUY.value
+                else (0.5 - proba_up) * 2.0
+            )
+            ml_signed = max(-1.0, min(1.0, ml_signed))
             logger.info(
                 f"REBALANCE rank #{rank} {decision.ticker}: action={action} "
-                f"score={score:.4f} conf={conf:.4f} proba_up={proba_up:.4f}"
+                f"score={score:.4f} conf={conf:.4f} proba_up={proba_up:.4f} "
+                f"ml_signed={ml_signed:+.3f} [{self._agreement_label(ml_signed)}]"
             )
 
         # Refresh broker cash before each leg so margin/commission matches Arenago after prior fills.

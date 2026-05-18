@@ -79,6 +79,19 @@ class ScheduleSettings(BaseSettings):
     # Пустая строка / None — дедлайн отключён.
     final_liquidation_at: Optional[str] = None
 
+    # ---- Hybrid score (LLM × Boosting) ----
+    # Формула (см. TradingBot._hybrid_score в main.py):
+    #   ml_signed = (proba_up - 0.5) * 2.0    # для BUY: +1=боост за лонг, -1=против
+    #             = (0.5 - proba_up) * 2.0    # для SELL: +1=боост за шорт, -1=против
+    #   score_raw = w_llm * conf
+    #             + w_boost * ml_signed             # знаковый: ШТРАФ при противоречии
+    #             + w_agree * conf * max(0, ml_signed)   # БОНУС за согласие
+    #   score     = max(0, score_raw)
+    # При w_agree=0 и w_boost через max(0, …) — формула вырождается в исходную линейную.
+    score_llm_weight: float = 0.6
+    score_boost_weight: float = 0.4
+    score_agreement_bonus: float = 0.2
+
 
 class DataSettings(BaseSettings):
     """Data storage and API settings."""

@@ -81,11 +81,23 @@ final_liquidation_at  (ISO 8601 c TZ, например "2026-06-10T14:00:00+03:0
      и повторяется до прохода или до 1 лота.
 2) Скрининг, бустинг, техника, цены по кандидатам.
 3) LLM по каждому кандидату → BUY / SELL / HOLD.
-4) Ранжирование только BUY и SELL по score = 0.6×confidence_LLM + 0.4×ml_strength.
+4) Ранжирование только BUY и SELL по ГИБРИДНОМУ score (LLM × Boosting):
+       ml_signed = (proba_up - 0.5)*2   для BUY    ∈ [-1, +1]
+                 = (0.5 - proba_up)*2   для SELL
+       score = w_llm*conf
+             + w_boost*ml_signed                    # знаковый: ШТРАФ при противоречии
+             + w_agree*conf*max(0, ml_signed)       # БОНУС за согласие
+       score = max(0, score)                        # clamp ≥ 0
+   • Веса конфигурируются в schedule.score_llm_weight / score_boost_weight /
+     score_agreement_bonus (дефолты 0.6 / 0.4 / 0.2).
+   • Если бустинг ПРОТИВ направления LLM — score явно проседает (раньше штрафа не было).
+   • В логах REBALANCE rank теперь печатается ml_signed и метка
+     STRONG_AGREE / AGREE / NEUTRAL / DISAGREE / STRONG_DISAGREE.
 5) Промоушен лонгов — только если rebalance_allow_promoted_long: true (см. выше).
 6) Отбор до rebalance_top_n: сначала BUY сверху, недостающее — SELL (шорты),
    не больше rebalance_max_shorts шортов.
 7) Размер ног — доля от суммы score; перед каждой ногой кэш у брокера заново.
+   Если score у тикера = 0 (например, схлопнулся штрафом противоречия) → 0 аллокации.
 8) Каждая открывающая заявка (BUY / SHORT SELL) тоже идёт через MARGIN-RETRY:
    если брокер отказывает по обеспечению, сумма сделки уменьшается вдвое и снова,
    пока не пройдёт или пока не дойдём до 1 лота.
@@ -158,6 +170,12 @@ final_liquidation_at  (ISO 8601 c TZ, например "2026-06-10T14:00:00+03:0
   [ ] rebalance_cash_buffer_rub достаточен для маржи/погрешности
   [ ] final_liquidation_at — корректная дата+время+TZ дедлайна полной ликвидации
       (для текущего запуска: "2026-06-10T14:00:00+03:00")
+  [ ] Веса гибридного score — score_llm_weight / score_boost_weight /
+      score_agreement_bonus (дефолт 0.6 / 0.4 / 0.2). Если хочется отключить
+      штраф/бонус и вернуться к старой формуле — поставить
+      score_boost_weight: 0.4, score_agreement_bonus: 0.0 + патчить ml_signed под max(0,…)
+      (или оставить как есть — текущая формула «штраф+бонус» обратно-совместима
+      по ранжированию, когда сигналы согласованы).
   [ ] В .env ключи API (брокер, MOEX, LLM) актуальны
 
 
@@ -180,3 +198,6 @@ final_liquidation_at  (ISO 8601 c TZ, например "2026-06-10T14:00:00+03:0
   rebalance_cash_buffer_rub: 100
   rebalance_allow_promoted_long: false
   final_liquidation_at: "2026-06-10T14:00:00+03:00"   # 10 июня 14:00 МСК — полная продажа в ноль
+  score_llm_weight: 0.6        # вес LLM-confidence
+  score_boost_weight: 0.4      # ЗНАКОВЫЙ вес бустинга (штраф при противоречии)
+  score_agreement_bonus: 0.2   # мультипликативный бонус за согласие сигналов

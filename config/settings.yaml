@@ -69,6 +69,15 @@ schedule:
   # (2) строго flat'ит брокер до нуля (margin-retry уменьшает заявку при отказе по обеспечению),
   # (3) завершает работу. Пустое значение / отсутствие ключа = дедлайн отключён.
   final_liquidation_at: "2026-06-10T14:00:00+03:00"
+  # ---- Гибридный score (LLM × Boosting) ----
+  # score = w_llm*conf + w_boost*ml_signed + w_agree*conf*max(0, ml_signed)   (затем clamp ≥ 0)
+  # ml_signed ∈ [-1, +1] — знаковый бустинг относительно направления LLM
+  # (+1 = бустинг полностью «за» направление LLM, -1 = «против»).
+  # w_boost — теперь ЗНАКОВЫЙ: при противоречии бустинга score падает (штраф).
+  # w_agree — мультипликативный бонус ТОЛЬКО когда оба сигнала согласны (ml_signed > 0).
+  score_llm_weight: 0.6
+  score_boost_weight: 0.4
+  score_agreement_bonus: 0.2
 
 # Data settings
 data:
