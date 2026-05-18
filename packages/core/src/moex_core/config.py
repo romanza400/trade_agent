@@ -60,6 +60,12 @@ class ScheduleSettings(BaseSettings):
     weekend_end: str = "19:00"
     poll_interval_seconds: int = 30
     cycle_interval_minutes: int = 60  # Run main cycle every hour
+    rebalance_enabled: bool = False
+    rebalance_day_pattern: list[int] = Field(default_factory=lambda: [2, 3])
+    rebalance_test_interval_minutes: int = 0
+    rebalance_top_n: int = 3
+    rebalance_max_shorts: int = 2
+    rebalance_cash_buffer_rub: Decimal = Decimal("100")
 
 
 class DataSettings(BaseSettings):

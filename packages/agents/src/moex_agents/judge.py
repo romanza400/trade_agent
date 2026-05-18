@@ -82,6 +82,7 @@ class JudgeAgent:
         cash_rub: float,
         open_positions: int,
         market_context: Optional[dict] = None,
+        technical_signal: Optional[TechnicalSignal] = None,
     ) -> TradeDecision:
         """
         Make a trading decision using LLM-based news agent.
@@ -115,6 +116,9 @@ class JudgeAgent:
                 cash_rub=cash_rub,
                 open_positions=open_positions,
                 market_context=market_context or {},
+                technical_context=self._build_technical_context(
+                    candidate, technical_signal
+                ),
             )
             
             # Convert LLM decision to TradeDecision
@@ -360,6 +364,7 @@ class JudgeAgent:
         cash_rub: float,
         open_positions: int,
         market_context: Optional[dict] = None,
+        technical_signals: Optional[dict[str, TechnicalSignal]] = None,
     ) -> list[TradeDecision]:
         """
         Make LLM-based decisions for multiple candidates.
@@ -396,6 +401,11 @@ class JudgeAgent:
                 cash_rub=cash_rub,
                 open_positions=open_positions,
                 market_context=market_context,
+                technical_signal=(
+                    technical_signals.get(candidate.ticker)
+                    if technical_signals is not None
+                    else None
+                ),
             )
             decisions.append(decision)
         
@@ -407,4 +417,51 @@ class JudgeAgent:
         logger.info(f"LLM batch decisions: {buys} BUY, {sells} SELL, {holds} HOLD")
         
         return decisions
+
+    def _build_technical_context(
+        self,
+        candidate: UniverseCandidate,
+        technical_signal: Optional[TechnicalSignal],
+    ) -> dict:
+        """
+        Build technical indicators payload for LLM prompt.
+
+        Notes:
+        - Indicators are computed on 1h candles by current analyzer pipeline.
+        - Include analyzer parameters so model understands feature provenance.
+        """
+        signal = technical_signal
+        return {
+            "candles_interval_minutes": 60,
+            "candles_interval_label": "1h",
+            "history_days": self.settings.technical.history_days,
+            "params": {
+                "rsi_period": self.settings.technical.rsi_period,
+                "rsi_overbought": self.settings.technical.rsi_overbought,
+                "rsi_oversold": self.settings.technical.rsi_oversold,
+                "macd_fast": self.settings.technical.macd_fast,
+                "macd_slow": self.settings.technical.macd_slow,
+                "macd_signal": self.settings.technical.macd_signal,
+                "volume_avg_period": self.settings.technical.volume_avg_period,
+            },
+            "features": {
+                "rsi": signal.rsi if signal else candidate.rsi,
+                "macd": signal.macd if signal else None,
+                "macd_signal": signal.macd_signal if signal else None,
+                "macd_histogram": (
+                    signal.macd_histogram if signal else candidate.macd_histogram
+                ),
+                "volume_ratio": signal.volume_ratio if signal else None,
+                "composite_score": (
+                    signal.composite_score if signal else candidate.composite_score
+                ),
+                "direction": (
+                    signal.direction.value if signal is not None else candidate.direction.value
+                ),
+                "confidence": signal.confidence if signal else None,
+                "rsi_extreme": signal.rsi_extreme if signal else None,
+                "macd_crossover": signal.macd_crossover if signal else None,
+                "volume_spike": signal.volume_spike if signal else None,
+            },
+        }
 

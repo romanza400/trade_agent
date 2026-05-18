@@ -361,6 +361,10 @@ class ExecutionAgent:
         """
         return await self._broker.get_portfolio()
 
+    async def get_broker_available_cash(self) -> Optional[Decimal]:
+        """Get available cash reported by broker API."""
+        return await self._broker.get_available_cash()
+
     async def close(self) -> None:
         """Close broker connection."""
         await self._broker.close()

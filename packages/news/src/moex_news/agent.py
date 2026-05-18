@@ -34,6 +34,7 @@ class NewsAgentInput:
     cash_rub: float
     open_positions: int
     market_context: dict[str, Any] = field(default_factory=dict)
+    technical_context: dict[str, Any] = field(default_factory=dict)
     news: list[NewsItem] = field(default_factory=list)
 
 
@@ -241,6 +242,7 @@ def _decision_prompt_payload(inp: NewsAgentInput) -> dict[str, Any]:
         "cash_rub": inp.cash_rub,
         "open_positions": inp.open_positions,
         "market_context": inp.market_context,
+        "technical_context": inp.technical_context,
         "news": [
             {
                 "title": item.title,
@@ -276,6 +278,16 @@ SYSTEM_PROMPT = """
 - Положительная недельная дельта IMOEX слегка поддерживает long и ослабляет short.
 - Отрицательная недельная дельта IMOEX слегка поддерживает short и ослабляет long.
 - Если дельта IMOEX около нуля, не делай вывод только по индексу.
+
+Как использовать technical_context (техпризнаки по тикеру):
+- Вход может содержать объект technical_context с полями:
+  - candles_interval_minutes / candles_interval_label: таймфрейм свечей, на которых считались признаки
+  - params: параметры индикаторов (rsi_period, macd_fast/slow/signal и т.д.)
+  - features: рассчитанные признаки (rsi, macd, macd_signal, macd_histogram, volume_ratio, composite_score, direction, confidence и флаги)
+- Эти признаки относятся к текущему тикеру и должны учитываться вместе с boosting_proba_up.
+- Если признаки и boosting согласованы по направлению, уверенность можно повышать.
+- Если признаки противоречат boosting, снижай уверенность и чаще выбирай skip.
+- При отсутствии части техданных не выдумывай значения, работай по доступным полям.
 
 Правила ответа:
 1) Верни ТОЛЬКО JSON.
@@ -350,6 +362,7 @@ class NewsAgent:
         cash_rub: float,
         open_positions: int,
         market_context: Optional[dict[str, Any]] = None,
+        technical_context: Optional[dict[str, Any]] = None,
         news: Optional[list[NewsItem]] = None,
     ) -> tuple[NewsAgentDecision, dict[str, Any]]:
         """
@@ -362,6 +375,7 @@ class NewsAgent:
             cash_rub: Available cash in RUB
             open_positions: Number of open positions
             market_context: Extra market context (e.g., IMOEX deltas)
+            technical_context: Technical features + candle timeframe for this ticker
             news: News items (fetched if not provided)
 
         Returns:
@@ -383,6 +397,7 @@ class NewsAgent:
             cash_rub=cash_rub,
             open_positions=open_positions,
             market_context=market_context or {},
+            technical_context=technical_context or {},
             news=news,
         )
         _validate_input(inp)
