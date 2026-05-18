@@ -15,7 +15,6 @@ ENV PYTHONOPTIMIZE=1 \
 
 COPY packages/  ${APP_DIR}/packages/
 COPY config/ ${APP_DIR}/config
-COPY data/artifacts ${APP_DIR}/data/artifacts
 COPY pyproject.toml uv.lock  ${APP_DIR}
 
 RUN uv sync --no-python-downloads --no-cache --frozen --no-dev --no-editable
@@ -31,11 +30,12 @@ COPY --from=builder $APP_DIR/.venv $APP_DIR/.venv
 COPY main.py ./
 COPY packages/  ${APP_DIR}/packages/
 COPY config/ ${APP_DIR}/config
-COPY data/artifacts ${APP_DIR}/data/artifacts
 
 ENV VIRTUAL_ENV="${APP_DIR}/.venv"
 ENV PATH="${APP_DIR}/.venv/bin:${PATH}"
 ENV PYTHONUNBUFFERED=1
 ENV CONFIG_PATH=${APP_DIR}/config/settings.yaml
+
+RUN mkdir -p /data && chown 999:999 /data
 
 CMD ["python", "main.py"]

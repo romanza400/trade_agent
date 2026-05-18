@@ -65,7 +65,7 @@ class ScheduleSettings(BaseSettings):
 class DataSettings(BaseSettings):
     """Data storage and API settings."""
     moex_base_url: str = "https://iss.moex.com/iss"
-    data_dir: Path = Path("./data")
+    data_dir: Path = Path("/data")
     sqlite_db: str = "trading.db"
     parquet_dir: str = "ohlcv"
     api_rate_limit_per_second: float = 1.0
@@ -78,10 +78,10 @@ class BrokerSettings(BaseSettings):
 class BoostingSettings(BaseSettings):
     """ML boosting model settings."""
     enabled: bool = True
-    model_path: str = "data/artifacts/model.pkl"
-    features_path: str = "data/artifacts/features.pkl"
-    fill_values_path: str = "data/artifacts/fill_values.pkl"
-    cache_dir: str = "data/cache"
+    model_path: str = "config/artifacts/model.pkl"
+    features_path: str = "config/artifacts/features.pkl"
+    fill_values_path: str = "config/artifacts/fill_values.pkl"
+    cache_dir: str = "/data/cache"
     lookback_days: int = 45
     warmup_days: int = 180
     candle_period: str = "3h"  # 3-hour candles for model
