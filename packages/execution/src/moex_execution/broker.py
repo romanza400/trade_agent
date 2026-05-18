@@ -13,7 +13,7 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from enum import Enum
 from typing import Optional
 import os
@@ -71,6 +71,8 @@ class BaseBroker(ABC):
         ticker: str,
         side: OrderSide,
         shares: int,
+        *,
+        closing_position: bool = False,
     ) -> OrderResult:
         """
         Place a market order.
@@ -79,6 +81,8 @@ class BaseBroker(ABC):
             ticker: Stock ticker symbol
             side: BUY or SELL
             shares: Number of shares (not lots)
+            closing_position: If True, round size so the full position can close on lot-sized venues
+                (round up to whole lots on Arenago); opening orders use conservative rounding.
             
         Returns:
             OrderResult with execution details
@@ -98,6 +102,11 @@ class BaseBroker(ABC):
     @abstractmethod
     async def get_positions(self) -> dict[str, int]:
         """Get current positions (ticker -> shares)."""
+        pass
+
+    @abstractmethod
+    async def get_available_cash(self) -> Optional[Decimal]:
+        """Get available cash from broker, if provided by API."""
         pass
     
     @abstractmethod
@@ -148,6 +157,8 @@ class PaperBroker(BaseBroker):
         ticker: str,
         side: OrderSide,
         shares: int,
+        *,
+        closing_position: bool = False,
     ) -> OrderResult:
         """Simulate market order execution at current price."""
         self._order_counter += 1
@@ -171,6 +182,31 @@ class PaperBroker(BaseBroker):
                 message="Could not get market price",
             )
         
+        trade_shares = shares
+        if closing_position:
+            current_qty = self._positions.get(ticker, 0)
+            if side == OrderSide.SELL and current_qty > 0:
+                trade_shares = min(shares, current_qty)
+            elif side == OrderSide.BUY and current_qty < 0:
+                trade_shares = min(shares, abs(current_qty))
+            elif (side == OrderSide.SELL and current_qty <= 0) or (
+                side == OrderSide.BUY and current_qty >= 0
+            ):
+                trade_shares = 0
+        if trade_shares <= 0:
+            return OrderResult(
+                order_id=order_id,
+                ticker=ticker,
+                side=side,
+                requested_shares=shares,
+                filled_shares=0,
+                average_price=Decimal("0"),
+                commission=Decimal("0"),
+                status=OrderStatus.REJECTED,
+                timestamp=datetime.now(),
+                message="Paper: nothing to close at current virtual position",
+            )
+
         # Simulate slippage (0.01% for paper trading)
         slippage = Decimal("0.0001")
         if side == OrderSide.BUY:
@@ -179,16 +215,16 @@ class PaperBroker(BaseBroker):
             fill_price = current_price * (1 - slippage)
         
         # Calculate commission
-        trade_value = fill_price * Decimal(shares)
+        trade_value = fill_price * Decimal(trade_shares)
         commission = trade_value * self.commission_rate
         
         # Update virtual positions
         current_qty = self._positions.get(ticker, 0)
         if side == OrderSide.BUY:
-            self._positions[ticker] = current_qty + shares
+            self._positions[ticker] = current_qty + trade_shares
             self._cash -= (trade_value + commission)
         else:
-            self._positions[ticker] = current_qty - shares
+            self._positions[ticker] = current_qty - trade_shares
             self._cash += (trade_value - commission)
             if self._positions[ticker] == 0:
                 del self._positions[ticker]
@@ -198,13 +234,13 @@ class PaperBroker(BaseBroker):
             "order_id": order_id,
             "ticker": ticker,
             "side": side.value,
-            "shares": shares,
+            "shares": trade_shares,
             "price": float(fill_price),
             "timestamp": datetime.now().isoformat(),
         })
         
         logger.info(
-            f"[PAPER] {side.value.upper()} {ticker} x{shares} @ {fill_price:.2f} "
+            f"[PAPER] {side.value.upper()} {ticker} x{trade_shares} @ {fill_price:.2f} "
             f"(value: {trade_value:.2f}, commission: {commission:.2f})"
         )
         
@@ -212,8 +248,8 @@ class PaperBroker(BaseBroker):
             order_id=order_id,
             ticker=ticker,
             side=side,
-            requested_shares=shares,
-            filled_shares=shares,  # Paper trading always fills completely
+            requested_shares=trade_shares,
+            filled_shares=trade_shares,  # Paper trading always fills completely
             average_price=fill_price.quantize(Decimal("0.01")),
             commission=commission.quantize(Decimal("0.01")),
             status=OrderStatus.FILLED,
@@ -243,6 +279,10 @@ class PaperBroker(BaseBroker):
     async def get_positions(self) -> dict[str, int]:
         """Get virtual positions."""
         return dict(self._positions)
+
+    async def get_available_cash(self) -> Optional[Decimal]:
+        """Get virtual available cash."""
+        return self._cash
     
     async def get_trades_today(self) -> list[dict]:
         """Get today's virtual trades."""
@@ -296,6 +336,11 @@ class ArenagoBroker(BaseBroker):
         self._client: Optional[httpx.AsyncClient] = None
         self._order_counter = 0
         self._lot_size_cache: dict[str, int] = {}
+        # Arenago /api/submit_order: в проде quantity сейчас трактуется как лоты (GAZP lot=10 при
+        # отправке «акций» давал ~10× завышение маржи). При lot_size=1 лоты = акции.
+        # Если у вашего кабинета иначе — ARENAGO_SUBMIT_QUANTITY_IN_LOTS=false (шлём акции).
+        _q = os.getenv("ARENAGO_SUBMIT_QUANTITY_IN_LOTS", "true").strip().lower()
+        self._submit_quantity_in_lots = _q not in ("0", "false", "no", "off")
         
         logger.info(f"Arenago broker initialized for portfolio: {portfolio_name}")
     
@@ -317,38 +362,131 @@ class ArenagoBroker(BaseBroker):
         ticker: str,
         side: OrderSide,
         shares: int,
+        *,
+        closing_position: bool = False,
     ) -> OrderResult:
         """
         Place market order via Arenago API.
-        
+
         API: POST /api/submit_order
+
+        Поле ``quantity`` в payload: по умолчанию **лоты** (см. ``ARENAGO_SUBMIT_QUANTITY_IN_LOTS``).
+        Параметр ``shares`` у метода всегда в **акциях**; при открытии — кратность лоту вниз.
+        При закрытии — **не больше** фактической позиции: сначала целые лоты вниз (хвост —
+        следующей заявкой в ``close_position`` / раунде flatten); хвост меньше лота уходит в API
+        как ``quantity`` в **штуках** (см. предупреждение в логе), иначе при ceil до лота
+        запрашивалось бы больше акций, чем есть (напр. 117 → 12 лотов = 120), и сделка могла
+        отклоняться или не дожиматься.
         """
         self._order_counter += 1
         order_id = f"ARENA-{self._order_counter:08d}"
-        
-        # Map side to Arenago direction
+
+        lot_size = await self.get_lot_size(ticker)
+        if lot_size <= 0:
+            lot_size = 1
+        if shares <= 0:
+            return OrderResult(
+                order_id=order_id,
+                ticker=ticker,
+                side=side,
+                requested_shares=0,
+                filled_shares=0,
+                average_price=Decimal("0"),
+                commission=Decimal("0"),
+                status=OrderStatus.REJECTED,
+                timestamp=datetime.now(),
+                message="Invalid shares <= 0",
+            )
+
+        # Как трактовать поле quantity в ответе API для этой заявки
+        payload_quantity_in_lots = self._submit_quantity_in_lots
+        quantity_lots: int
+
+        if closing_position:
+            lots_floor = shares // lot_size
+            whole_shares = lots_floor * lot_size
+            tail = shares - whole_shares
+            if lots_floor > 0:
+                quantity_lots = lots_floor
+                shares = whole_shares
+                if tail > 0:
+                    logger.info(
+                        f"[ARENAGO] {ticker} close: clip to {shares} sh "
+                        f"({quantity_lots} lots × {lot_size}); tail {tail} sh on next leg"
+                    )
+            elif tail > 0:
+                quantity_lots = 0
+                shares = tail
+                if self._submit_quantity_in_lots:
+                    logger.warning(
+                        f"[ARENAGO] {ticker} close: odd-lot tail {shares} sh "
+                        f"(< lot_size={lot_size}); sending quantity as SHARES. "
+                        "If the order is rejected or size is wrong, set "
+                        "ARENAGO_SUBMIT_QUANTITY_IN_LOTS=false for this bot."
+                    )
+                payload_quantity_in_lots = False
+            else:
+                return OrderResult(
+                    order_id=order_id,
+                    ticker=ticker,
+                    side=side,
+                    requested_shares=0,
+                    filled_shares=0,
+                    average_price=Decimal("0"),
+                    commission=Decimal("0"),
+                    status=OrderStatus.REJECTED,
+                    timestamp=datetime.now(),
+                    message="Close size rounds to zero lots",
+                )
+        else:
+            remainder = shares % lot_size
+            if remainder:
+                adj = shares - remainder
+                logger.warning(
+                    f"[ARENAGO] {ticker}: shares {shares} not multiple of lot_size={lot_size}, using {adj}"
+                )
+                shares = adj
+                if shares <= 0:
+                    return OrderResult(
+                        order_id=order_id,
+                        ticker=ticker,
+                        side=side,
+                        requested_shares=0,
+                        filled_shares=0,
+                        average_price=Decimal("0"),
+                        commission=Decimal("0"),
+                        status=OrderStatus.REJECTED,
+                        timestamp=datetime.now(),
+                        message="Shares rounded to zero lots",
+                    )
+            quantity_lots = shares // lot_size
+
         direction = "B" if side == OrderSide.BUY else "S"
-        
+
+        if payload_quantity_in_lots:
+            payload_qty = quantity_lots
+        else:
+            payload_qty = shares
+
         payload = {
             "direction": direction,
             "secid": ticker,
-            "quantity": shares,
+            "quantity": payload_qty,
             "bot": self.portfolio_name,
         }
-        
+
         try:
             client = await self._get_client()
             response = await client.post("/api/submit_order", json=payload)
             data = response.json()
-            
+
             # Check for error response
             if "error" in data:
                 error_msg = data["error"]
                 logger.error(f"[ARENAGO] Order failed: {error_msg}")
-                
-                # Map error to appropriate status
+
                 status = OrderStatus.REJECTED
-                
+
                 return OrderResult(
                     order_id=order_id,
                     ticker=ticker,
@@ -361,28 +499,45 @@ class ArenagoBroker(BaseBroker):
                     timestamp=datetime.now(),
                     message=error_msg,
                 )
-            
+
             # Success response
             if data.get("success"):
                 price = Decimal(str(data.get("price", 0)))
-                filled_qty = int(data.get("quantity", shares))
                 order_value = Decimal(str(data.get("order_value", 0)))
                 remaining_cash = Decimal(str(data.get("remaining_cash", 0)))
-                
-                # Calculate commission
+                filled_qty_raw = int(data.get("quantity", 0))
+
+                if price > 0 and order_value > 0:
+                    filled_shares = int(
+                        (order_value / price).to_integral_value(rounding=ROUND_DOWN)
+                    )
+                elif filled_qty_raw > 0:
+                    filled_shares = (
+                        filled_qty_raw * lot_size
+                        if payload_quantity_in_lots
+                        else filled_qty_raw
+                    )
+                else:
+                    filled_shares = 0
+
+                filled_shares = min(filled_shares, shares)
+
                 commission = order_value * self.commission_rate
-                
+
+                lots_sent = quantity_lots
+                qty_note = "lots" if payload_quantity_in_lots else "sh"
                 logger.info(
-                    f"[ARENAGO] {side.value.upper()} {ticker} x{filled_qty} @ {price:.2f} "
-                    f"(value: {order_value:.2f}, remaining: {remaining_cash:.2f})"
+                    f"[ARENAGO] {side.value.upper()} {ticker} x{filled_shares} sh "
+                    f"(req {shares} sh; payload {payload_qty} {qty_note} ≈ {lots_sent} lot × {lot_size}) "
+                    f"@ {price:.2f} (value: {order_value:.2f}, remaining: {remaining_cash:.2f})"
                 )
-                
+
                 return OrderResult(
                     order_id=order_id,
                     ticker=ticker,
                     side=side,
                     requested_shares=shares,
-                    filled_shares=filled_qty,
+                    filled_shares=filled_shares,
                     average_price=price,
                     commission=commission.quantize(Decimal("0.01")),
                     status=OrderStatus.FILLED,
@@ -390,7 +545,7 @@ class ArenagoBroker(BaseBroker):
                     message=data.get("message", "Trade executed"),
                     remaining_cash=remaining_cash,
                 )
-            
+
             # Unknown response format
             logger.warning(f"[ARENAGO] Unexpected response: {data}")
             return OrderResult(
@@ -405,7 +560,7 @@ class ArenagoBroker(BaseBroker):
                 timestamp=datetime.now(),
                 message=f"Unexpected response: {data}",
             )
-            
+
         except httpx.HTTPError as e:
             logger.error(f"[ARENAGO] HTTP error: {e}")
             return OrderResult(
@@ -436,7 +591,7 @@ class ArenagoBroker(BaseBroker):
             )
     
     async def get_lot_size(self, ticker: str) -> int:
-        """Get lot size from MOEX (Arenago uses shares directly)."""
+        """Lot size from MOEX; при отправке в Arenago quantity = shares // lot_size (лоты)."""
         if ticker in self._lot_size_cache:
             return self._lot_size_cache[ticker]
         
@@ -453,12 +608,14 @@ class ArenagoBroker(BaseBroker):
         """Get portfolio information from Arenago."""
         positions = await self.get_positions()
         trades = await self.get_trades_today()
+        available_cash = await self.get_available_cash()
         
         return {
             "positions": positions,
             "trades_today": trades,
             "broker": "arenago",
             "portfolio": self.portfolio_name,
+            "cash": float(available_cash) if available_cash is not None else None,
         }
     
     async def get_positions(self) -> dict[str, int]:
@@ -482,14 +639,44 @@ class ArenagoBroker(BaseBroker):
             if isinstance(data, list):
                 for pos in data:
                     ticker = pos.get("secid") or pos.get("ticker")
-                    qty = pos.get("quantity") or pos.get("shares", 0)
-                    if ticker and qty:
-                        positions[ticker] = int(qty)
+                    raw_qty = (
+                        pos.get("position")
+                        if pos.get("position") is not None
+                        else pos.get("quantity")
+                    )
+                    if raw_qty is None:
+                        raw_qty = pos.get("shares")
+                    if raw_qty is None:
+                        raw_qty = pos.get("qty")
+                    if ticker and raw_qty is not None:
+                        try:
+                            qty = int(float(raw_qty))
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                f"[ARENAGO] Could not parse position qty for {ticker}: {raw_qty}"
+                            )
+                            continue
+                        if os.getenv(
+                            "ARENAGO_POSITIONS_IN_LOTS", ""
+                        ).strip().lower() in ("1", "true", "yes"):
+                            ls = await self.get_lot_size(ticker)
+                            if ls > 1:
+                                qty *= ls
+                        if qty != 0:
+                            positions[ticker] = qty
             elif isinstance(data, dict):
                 # Could be {ticker: quantity} format
                 for key, value in data.items():
                     if key not in ("error", "success", "message"):
-                        positions[key] = int(value) if isinstance(value, (int, float)) else 0
+                        qty = int(value) if isinstance(value, (int, float)) else 0
+                        if os.getenv(
+                            "ARENAGO_POSITIONS_IN_LOTS", ""
+                        ).strip().lower() in ("1", "true", "yes"):
+                            ls = await self.get_lot_size(key)
+                            if ls > 1:
+                                qty *= ls
+                        if qty != 0:
+                            positions[key] = qty
             
             logger.debug(f"[ARENAGO] Positions: {positions}")
             return positions
@@ -522,6 +709,46 @@ class ArenagoBroker(BaseBroker):
         except Exception as e:
             logger.error(f"[ARENAGO] Error getting trades: {e}")
             return []
+
+    async def get_available_cash(self) -> Optional[Decimal]:
+        """
+        Get available cash for current portfolio/bot.
+
+        API: GET /api/bots
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get("/api/bots")
+            data = response.json()
+
+            if isinstance(data, dict) and "error" in data:
+                logger.warning(f"[ARENAGO] Get bots error: {data['error']}")
+                return None
+
+            bots = data if isinstance(data, list) else []
+            target_name = str(self.portfolio_name).strip()
+            for bot in bots:
+                if not isinstance(bot, dict):
+                    continue
+                name = str(bot.get("name", "")).strip()
+                if name != target_name:
+                    continue
+
+                raw_cash = bot.get("cash_balance")
+                if raw_cash is None:
+                    raw_cash = bot.get("cash")
+                if raw_cash is None:
+                    logger.warning(
+                        f"[ARENAGO] Bot {target_name} found but cash field is missing"
+                    )
+                    return None
+                return Decimal(str(raw_cash))
+
+            logger.warning(f"[ARENAGO] Bot {target_name} not found in /api/bots")
+            return None
+        except Exception as e:
+            logger.error(f"[ARENAGO] Error getting available cash: {e}")
+            return None
     
     async def is_market_open(self) -> bool:
         """

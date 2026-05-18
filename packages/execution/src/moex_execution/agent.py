@@ -1,5 +1,6 @@
 """Execution Agent - places orders and manages trade lifecycle."""
 
+import asyncio
 import logging
 from decimal import Decimal
 from typing import Optional
@@ -19,8 +20,29 @@ from moex_risk import RiskManager
 
 from .broker import (
     BaseBroker,
+    OrderResult,
     OrderSide,
+    OrderStatus,
     create_broker,
+)
+
+
+_MARGIN_REJECT_KEYWORDS: tuple[str, ...] = (
+    "margin",
+    "обеспеч",
+    "обеспеч.",
+    "недостат",
+    "не хватает",
+    "не достаточно",
+    "insufficient",
+    "not enough",
+    "cash",
+    "balance",
+    "лимит",
+    "limit",
+    "exceed",
+    "collateral",
+    "no funds",
 )
 
 logger = logging.getLogger(__name__)
@@ -84,6 +106,120 @@ class ExecutionAgent:
         """Get the broker instance."""
         return self._broker
 
+    @staticmethod
+    def _is_margin_or_cash_reject(result: OrderResult) -> bool:
+        """
+        Detect rejections caused by insufficient margin / collateral / cash on the broker side.
+
+        Arenago и большинство тестовых брокеров отвечают свободным текстом в поле message
+        (например «insufficient margin», «недостаточно средств», «обеспечение», «cash»),
+        поэтому единственный надёжный способ — простая проверка по ключевым словам.
+        """
+        if result.status != OrderStatus.REJECTED:
+            return False
+        msg = (result.message or "").lower()
+        if not msg:
+            # Без сообщения трактуем reject консервативно как «возможно по марже»,
+            # чтобы цикл попробовал уменьшить размер и снова: см. требование REBALANCE доки.
+            return True
+        return any(k in msg for k in _MARGIN_REJECT_KEYWORDS)
+
+    async def _place_with_size_reduction_retry(
+        self,
+        *,
+        ticker: str,
+        side: OrderSide,
+        shares: int,
+        closing_position: bool = False,
+        max_attempts: int = 14,
+    ) -> Optional[OrderResult]:
+        """
+        Разместить рыночную заявку, и если брокер отказал по марже/обеспечению/кэшу — уменьшать
+        размер вдвое (по числу лотов) и повторять, пока заявка не пройдёт или пока размер
+        не упадёт ниже одного лота.
+
+        Используется во ВСЕХ исходящих заявках бота (открытие лонга/шорта и закрытие позиции),
+        чтобы гарантировать вход/выход даже при «впритык» по марже у Arenago.
+        Returns:
+            Последний OrderResult (FILLED или REJECTED). None — только если ``shares <= 0``.
+        """
+        if shares <= 0:
+            return None
+
+        lot_size = await self._broker.get_lot_size(ticker)
+        if lot_size <= 0:
+            lot_size = 1
+
+        current = int(shares)
+        last: Optional[OrderResult] = None
+        attempt = 0
+        while current > 0 and attempt < max_attempts:
+            attempt += 1
+            last = await self._broker.place_market_order(
+                ticker=ticker,
+                side=side,
+                shares=current,
+                closing_position=closing_position,
+            )
+            if last.is_filled:
+                if attempt > 1:
+                    logger.info(
+                        "[MARGIN-RETRY] %s %s filled on attempt %d: %d sh "
+                        "(initial requested %d sh, lot=%d)",
+                        ticker,
+                        side.value.upper(),
+                        attempt,
+                        last.filled_shares,
+                        shares,
+                        lot_size,
+                    )
+                return last
+
+            if not self._is_margin_or_cash_reject(last):
+                # Не маржинальный отказ (например, неизвестный тикер / HTTP / market_closed) —
+                # ретраить нельзя.
+                return last
+
+            lots = current // lot_size
+            if lots <= 1:
+                logger.warning(
+                    "[MARGIN-RETRY] %s %s: отказ при минимальном размере 1 лот (%d sh): %s",
+                    ticker,
+                    side.value.upper(),
+                    current,
+                    last.message,
+                )
+                return last
+
+            new_lots = max(1, lots // 2)
+            new_shares = new_lots * lot_size
+            if new_shares >= current:
+                new_shares = current - lot_size
+            logger.warning(
+                "[MARGIN-RETRY] %s %s rejected (%s); уменьшаем %d→%d sh "
+                "(лоты %d→%d, lot_size=%d), повторяем",
+                ticker,
+                side.value.upper(),
+                last.message,
+                current,
+                new_shares,
+                lots,
+                new_lots,
+                lot_size,
+            )
+            current = new_shares
+
+        if last is not None and not last.is_filled:
+            logger.warning(
+                "[MARGIN-RETRY] %s %s: исчерпаны попытки (%d), последний статус %s — %s",
+                ticker,
+                side.value.upper(),
+                attempt,
+                last.status.value,
+                last.message,
+            )
+        return last
+
     async def execute_buy(
         self,
         decision: TradeDecision,
@@ -117,35 +253,52 @@ class ExecutionAgent:
             logger.error(f"Could not get current price for {ticker}")
             return None
 
-        # Estimate trade value and check cash
+        # Estimate trade value. Если денег «почти хватает» (округление по лотам +
+        # комиссия дали небольшой перебор по cash брокера) — урезаем shares ровно
+        # настолько, чтобы влезть, и продолжаем. Так лечится классический кейс
+        # «третья нога не открылась» при overshoot ~0.02% после двух первых ног.
         estimated_value = current_price * Decimal(shares)
-        estimated_commission = self.risk_manager.calculate_commission(
-            estimated_value
-        )
+        estimated_commission = self.risk_manager.calculate_commission(estimated_value)
         total_estimated_cost = estimated_value + estimated_commission
 
         if portfolio.cash < total_estimated_cost:
-            logger.warning(
-                f"Insufficient cash for {ticker}: need ~{total_estimated_cost}, have {portfolio.cash}"
+            commission_rate = Decimal(str(self.settings.trading.commission_rate))
+            affordable_value = portfolio.cash / (Decimal(1) + commission_rate)
+            max_shares = int(affordable_value / current_price) if current_price > 0 else 0
+            if max_shares <= 0:
+                logger.warning(
+                    f"Insufficient cash for {ticker}: even 1 share doesn't fit "
+                    f"(need ~{total_estimated_cost}, have {portfolio.cash}); skipping"
+                )
+                return None
+            logger.info(
+                f"Trim {ticker} shares to fit broker cash: {shares} → {max_shares} "
+                f"(was need ~{total_estimated_cost}, have {portfolio.cash})"
             )
-            return None
+            shares = max_shares
+            estimated_value = current_price * Decimal(shares)
+            estimated_commission = self.risk_manager.calculate_commission(estimated_value)
+            total_estimated_cost = estimated_value + estimated_commission
 
         # Check if market is open
         if not await self._broker.is_market_open():
             logger.warning(f"Market is closed, cannot execute buy for {ticker}")
             return None
 
-        # Place order via broker
+        # Place order via broker (с авто-уменьшением размера на margin/cash reject)
         logger.info(f"Placing BUY order: {ticker} x{shares}")
-        result = await self._broker.place_market_order(
+        result = await self._place_with_size_reduction_retry(
             ticker=ticker,
             side=OrderSide.BUY,
             shares=shares,
+            closing_position=False,
         )
 
-        if not result.is_filled:
+        if result is None or not result.is_filled:
+            status_str = result.status.value if result is not None else "no-result"
+            message_str = result.message if result is not None else "shares<=0"
             logger.error(
-                f"BUY order failed for {ticker}: {result.status.value} - {result.message}"
+                f"BUY order failed for {ticker}: {status_str} - {message_str}"
             )
             return None
 
@@ -192,14 +345,19 @@ class ExecutionAgent:
             return None
 
         logger.info(f"Placing SHORT SELL order: {ticker} x{shares}")
-        result = await self._broker.place_market_order(
+        # Если брокер отказал по обеспечению (margin/collateral/cash) — авто-уменьшаем
+        # размер вдвое и пробуем снова, пока не получится или не дойдём до 1 лота.
+        result = await self._place_with_size_reduction_retry(
             ticker=ticker,
             side=OrderSide.SELL,
             shares=shares,
+            closing_position=False,
         )
-        if not result.is_filled:
+        if result is None or not result.is_filled:
+            status_str = result.status.value if result is not None else "no-result"
+            message_str = result.message if result is not None else "shares<=0"
             logger.error(
-                f"SHORT SELL failed for {ticker}: {result.status.value} - {result.message}"
+                f"SHORT SELL failed for {ticker}: {status_str} - {message_str}"
             )
             return None
 
@@ -226,67 +384,100 @@ class ExecutionAgent:
         position: Position,
         portfolio: PortfolioState,
         reason: str = "manual",
+        *,
+        max_close_legs: int = 25,
+        leg_pause_seconds: float = 0.5,
     ) -> Optional[Trade]:
         """
         Close an existing position (long via SELL, short via BUY-to-cover).
+
+        По умолчанию — несколько попыток по факту остатка на брокере.
+        Для cycle-flatten в ``main`` задаётся ``max_close_legs`` > 1: иначе после клипа
+        по лотам хвост (< лота) не продаётся в том же проходе (Arenago: две заявки подряд).
         """
         ticker = position.ticker
-        shares = abs(position.shares)
-        side = OrderSide.SELL if position.shares > 0 else OrderSide.BUY
-        close_action = (
-            DecisionAction.SELL if side == OrderSide.SELL else DecisionAction.BUY
-        )
+        close_action: Optional[DecisionAction] = None
+        last_trade: Optional[Trade] = None
 
         if not await self._broker.is_market_open():
             logger.warning(f"Market is closed, cannot close position for {ticker}")
             return None
 
-        logger.info(
-            f"Placing CLOSE order: {ticker} x{shares} side={side.value.upper()} "
-            f"(reason: {reason})"
-        )
-        result = await self._broker.place_market_order(
-            ticker=ticker,
-            side=side,
-            shares=shares,
-        )
-        if not result.is_filled:
-            logger.error(
-                f"Close order failed for {ticker}: {result.status.value} - {result.message}"
+        for leg in range(max(1, max_close_legs)):
+            broker_snap = await self._broker.get_positions()
+            q = broker_snap.get(ticker)
+            if q is None or int(q) == 0:
+                if leg == 0:
+                    logger.info(f"No broker position for {ticker}, skip close")
+                break
+            q = int(q)
+            shares = abs(q)
+            side = OrderSide.SELL if q > 0 else OrderSide.BUY
+            close_action = (
+                DecisionAction.SELL if side == OrderSide.SELL else DecisionAction.BUY
             )
-            return None
 
-        entry_value = position.entry_price * Decimal(shares)
-        exit_value = result.average_price * Decimal(result.filled_shares)
-        entry_commission = self.risk_manager.calculate_commission(entry_value)
-        total_commission = entry_commission + result.commission
-        if position.shares > 0:
-            realized_pnl = (exit_value - entry_value) - total_commission
-        else:
-            realized_pnl = (entry_value - exit_value) - total_commission
+            logger.info(
+                f"Placing CLOSE order (leg {leg + 1}/{max_close_legs}): {ticker} "
+                f"x{shares} side={side.value.upper()} (reason: {reason})"
+            )
+            # При закрытии шорта BUY-to-cover тоже может упасть «по обеспечению» —
+            # используем retry с уменьшением размера.
+            result = await self._place_with_size_reduction_retry(
+                ticker=ticker,
+                side=side,
+                shares=shares,
+                closing_position=True,
+            )
+            if result is None or not result.is_filled or result.filled_shares <= 0:
+                status_str = result.status.value if result is not None else "no-result"
+                message_str = result.message if result is not None else "shares<=0"
+                logger.error(
+                    f"Close order failed for {ticker}: {status_str} - {message_str}"
+                )
+                break
 
-        trade = Trade(
-            ticker=ticker,
-            action=close_action,
-            shares=result.filled_shares,
-            price=result.average_price,
-            timestamp=result.timestamp,
-            status=TradeStatus.CLOSED,
-            commission=result.commission,
-            order_id=result.order_id,
-            exit_price=result.average_price,
-            exit_time=result.timestamp,
-            realized_pnl=realized_pnl,
-            exit_reason=reason,
-        )
-        trade.id = self.db.save_trade(trade)
+            entry_value = position.entry_price * Decimal(shares)
+            exit_value = result.average_price * Decimal(result.filled_shares)
+            entry_commission = self.risk_manager.calculate_commission(entry_value)
+            total_commission = entry_commission + result.commission
+            if q > 0:
+                realized_pnl = (exit_value - entry_value) - total_commission
+            else:
+                realized_pnl = (entry_value - exit_value) - total_commission
 
-        pnl_str = f"+{realized_pnl:.2f}" if realized_pnl > 0 else f"{realized_pnl:.2f}"
-        logger.info(
-            f"CLOSED POSITION: {ticker} x{result.filled_shares} @ {result.average_price} "
-            f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
-        )
-        return trade
+            trade = Trade(
+                ticker=ticker,
+                action=close_action,
+                shares=result.filled_shares,
+                price=result.average_price,
+                timestamp=result.timestamp,
+                status=TradeStatus.CLOSED,
+                commission=result.commission,
+                order_id=result.order_id,
+                exit_price=result.average_price,
+                exit_time=result.timestamp,
+                realized_pnl=realized_pnl,
+                exit_reason=reason,
+            )
+            trade.id = self.db.save_trade(trade)
+            last_trade = trade
+
+            pnl_str = f"+{realized_pnl:.2f}" if realized_pnl > 0 else f"{realized_pnl:.2f}"
+            logger.info(
+                f"CLOSED LEG: {ticker} x{result.filled_shares} @ {result.average_price} "
+                f"(P&L: {pnl_str}, reason: {reason}, order_id: {result.order_id})"
+            )
+
+            if leg_pause_seconds > 0:
+                await asyncio.sleep(leg_pause_seconds)
+
+        if last_trade is not None:
+            logger.info(
+                f"CLOSED POSITION DONE: {ticker} last leg x{last_trade.shares} "
+                f"(reason: {reason})"
+            )
+        return last_trade
 
     async def execute_sell(
         self,
@@ -360,6 +551,10 @@ class ExecutionAgent:
             Portfolio dict with positions, trades, etc.
         """
         return await self._broker.get_portfolio()
+
+    async def get_broker_available_cash(self) -> Optional[Decimal]:
+        """Get available cash reported by broker API."""
+        return await self._broker.get_available_cash()
 
     async def close(self) -> None:
         """Close broker connection."""

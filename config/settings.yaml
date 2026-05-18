@@ -3,7 +3,8 @@
 
 # Broker configuration
 # Supported brokers: "paper" (simulation), "arenago" (test environment)
-# Environment variables required for Arenago: ARENAGO_API_TOKEN
+# Environment variables for Arenago: ARENAGO_API_TOKEN;
+# optional: ARENAGO_SUBMIT_QUANTITY_IN_LOTS (default true), ARENAGO_POSITIONS_IN_LOTS
 broker:
   type: "arenago"                    # "paper" for simulation, "arenago" for test trading
   portfolio_name: "YA_week"          # Portfolio/bot name for Arenago API
@@ -53,7 +54,30 @@ schedule:
   weekend_start: "10:00"
   weekend_end: "19:00"
   poll_interval_seconds: 30   # Price polling interval
-  cycle_interval_minutes: 60  # Main cycle interval
+  # Unused: пауза между циклами берётся из rebalance_day_pattern или rebalance_test_interval_minutes.
+  cycle_interval_minutes: 60
+  # Интервал между полными циклами (каждый цикл: закрыть всё у брокера → скринер → LLM → взвешенный вход).
+  rebalance_day_pattern: [2, 3]  # Прод: через 2 дня, потом 3, по кругу (пока rebalance_test_interval_minutes = 0)
+  rebalance_test_interval_minutes: 8  # >0 — тест: пауза в минутах вместо day_pattern (на прод поставить 0)
+  rebalance_top_n: 3
+  rebalance_max_shorts: 2
+  rebalance_cash_buffer_rub: 100
+  # false = только реальные LLM BUY для лонгов (без «слабейший шорт → лонг»). true — для тестов/агрессивного набора.
+  rebalance_allow_promoted_long: true
+  # Жёсткий дедлайн полной ликвидации портфеля (ISO 8601 с TZ).
+  # В указанный момент бот: (1) перестаёт открывать новые позиции,
+  # (2) строго flat'ит брокер до нуля (margin-retry уменьшает заявку при отказе по обеспечению),
+  # (3) завершает работу. Пустое значение / отсутствие ключа = дедлайн отключён.
+  final_liquidation_at: "2026-06-10T14:00:00+03:00"
+  # ---- Гибридный score (LLM × Boosting) ----
+  # score = w_llm*conf + w_boost*ml_signed + w_agree*conf*max(0, ml_signed)   (затем clamp ≥ 0)
+  # ml_signed ∈ [-1, +1] — знаковый бустинг относительно направления LLM
+  # (+1 = бустинг полностью «за» направление LLM, -1 = «против»).
+  # w_boost — теперь ЗНАКОВЫЙ: при противоречии бустинга score падает (штраф).
+  # w_agree — мультипликативный бонус ТОЛЬКО когда оба сигнала согласны (ml_signed > 0).
+  score_llm_weight: 0.6
+  score_boost_weight: 0.4
+  score_agreement_bonus: 0.2
 
 # Data settings
 data:
@@ -84,7 +108,12 @@ news:
   llm_timeout_sec: 90
   news_days_back: 14           # Days of news to fetch
   news_limit: 30               # Max news items per ticker
-  min_confidence: 5            # 0-10 scale, below = skip
+  # 0-10. Решения LLM с confidence < min_confidence отбрасываются в HOLD.
+  # 3 = пропускаем «слабые» BUY/SELL в actionable, чтобы стабильно заполнять
+  # rebalance_top_n=3. Слабые сигналы всё равно уйдут в хвост ранга, особенно
+  # если бустинг с ними не согласен (новая формула штрафа). Раньше было 5 →
+  # цикл часто отбирал только 2 актива вместо 3.
+  min_confidence: 3
 
 # Logging
 log_level: "INFO"

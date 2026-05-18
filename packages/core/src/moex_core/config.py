@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 import yaml
-from pydantic import Field
+from pydantic import ConfigDict, Field
 from pydantic_settings import BaseSettings
 
 
@@ -54,12 +54,43 @@ class UniverseSettings(BaseSettings):
 
 class ScheduleSettings(BaseSettings):
     """Trading schedule settings (MSK timezone)."""
+
+    model_config = ConfigDict(extra="ignore")
+
     weekday_start: str = "07:00"
     weekday_end: str = "23:50"
     weekend_start: str = "10:00"
     weekend_end: str = "19:00"
     poll_interval_seconds: int = 30
-    cycle_interval_minutes: int = 60  # Run main cycle every hour
+    # Legacy: unused when cadence comes from rebalance_day_pattern / rebalance_test_interval_minutes.
+    cycle_interval_minutes: int = 60
+    rebalance_day_pattern: list[int] = Field(default_factory=lambda: [2, 3])
+    rebalance_test_interval_minutes: int = 0
+    rebalance_top_n: int = 3
+    rebalance_max_shorts: int = 2
+    rebalance_cash_buffer_rub: Decimal = Decimal("100")
+    # If false (recommended for 2–3d cadence): longs only from real LLM BUY; no SELL→BUY synthetic long.
+    rebalance_allow_promoted_long: bool = False
+    # Жёсткий дедлайн полной ликвидации портфеля (ISO 8601 с TZ, например "2026-06-10T14:00:00+03:00").
+    # По достижении этого момента бот:
+    #   1) не открывает НОВЫЕ позиции,
+    #   2) запускает строгий flatten до нуля у брокера (повтор раундов + margin-retry),
+    #   3) завершает работу.
+    # Пустая строка / None — дедлайн отключён.
+    final_liquidation_at: Optional[str] = None
+
+    # ---- Hybrid score (LLM × Boosting) ----
+    # Формула (см. TradingBot._hybrid_score в main.py):
+    #   ml_signed = (proba_up - 0.5) * 2.0    # для BUY: +1=боост за лонг, -1=против
+    #             = (0.5 - proba_up) * 2.0    # для SELL: +1=боост за шорт, -1=против
+    #   score_raw = w_llm * conf
+    #             + w_boost * ml_signed             # знаковый: ШТРАФ при противоречии
+    #             + w_agree * conf * max(0, ml_signed)   # БОНУС за согласие
+    #   score     = max(0, score_raw)
+    # При w_agree=0 и w_boost через max(0, …) — формула вырождается в исходную линейную.
+    score_llm_weight: float = 0.6
+    score_boost_weight: float = 0.4
+    score_agreement_bonus: float = 0.2
 
 
 class DataSettings(BaseSettings):

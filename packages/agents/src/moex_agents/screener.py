@@ -22,12 +22,12 @@ logger = logging.getLogger(__name__)
 
 class UniverseScreener:
     """
-    Screens the 20 allowed tickers to build a tradable universe.
+    Builds a tradable universe from all allowed tickers.
     
-    Filtering logic:
-    1. Liquidity gate: Top 80% by 20-day average volume
-    2. Technical pre-screen: RSI extremes, MACD confirmation, volume spike
-    3. Sector diversification: At least 3 sectors represented
+    Current logic:
+    1. Iterate through all ALLOWED_TICKERS
+    2. Compute technical indicators for each ticker
+    3. Return all successfully analyzed tickers (no pre-filter before LLM)
     """
     
     def __init__(
@@ -44,16 +44,16 @@ class UniverseScreener:
     
     async def screen(self) -> list[UniverseCandidate]:
         """
-        Screen all allowed tickers and return ranked candidates.
+        Screen all allowed tickers and return candidates for LLM.
         
         Returns:
-            List of UniverseCandidate objects sorted by composite score
+            List of UniverseCandidate objects for all analyzable tickers
         """
         logger.info("Starting universe screening...")
         candidates: list[UniverseCandidate] = []
         volume_data: dict[str, float] = {}
         
-        # First pass: Collect data and calculate volumes for all tickers
+        # Collect data and calculate technicals for all allowed tickers
         for ticker in ALLOWED_TICKERS:
             try:
                 # Get historical data
@@ -81,8 +81,9 @@ class UniverseScreener:
                     current_volume=int(vol_stats["current"]),
                     rsi=signal.rsi,
                     macd_histogram=signal.macd_histogram,
-                    passes_liquidity=True,  # Will be set in liquidity filter
-                    passes_technical=self._check_technical(signal),
+                    # Keep these flags for compatibility, but do not pre-filter.
+                    passes_liquidity=True,
+                    passes_technical=True,
                 )
                 candidates.append(candidate)
                 
@@ -94,20 +95,19 @@ class UniverseScreener:
             logger.warning("No candidates passed initial screening")
             return []
         
-        # Apply liquidity filter (top 80% by volume)
-        candidates = self._apply_liquidity_filter(candidates)
-        # Apply sector diversification
-        candidates = self._ensure_sector_diversity(candidates)
-        # Sort by absolute composite score (stronger signals first)
+        # No pre-filter before LLM: pass all analyzed tickers.
+        # LEGACY FILTERS DISABLED:
+        # candidates = self._apply_liquidity_filter(candidates)
+        # candidates = self._ensure_sector_diversity(candidates)
+        # candidates = [c for c in candidates if c.passes_technical]
+        # Keep deterministic ordering for logs/debugging.
         candidates.sort(key=lambda c: abs(c.composite_score), reverse=True)
-        # Take top N
-        top_n = self.settings.universe.top_n_candidates
-        result = candidates[:top_n]
         logger.info(
-            f"Universe screening complete: {len(result)} candidates "
-            f"from {len(set(c.sector for c in result))} sectors"
+            f"Universe screening complete: {len(candidates)} candidates "
+            f"from {len(set(c.sector for c in candidates))} sectors "
+            "(no technical/liquidity pre-filter before LLM)"
         )
-        return result
+        return candidates
     
     async def _get_or_fetch_data(self, ticker: str) -> pd.DataFrame:
         """Get data from storage or fetch from API."""
@@ -144,7 +144,7 @@ class UniverseScreener:
         return df
     
     def _check_technical(self, signal) -> bool:
-        """Check if signal passes technical pre-screen."""
+        """LEGACY (DISABLED): technical pre-screen helper."""
         # High conviction: RSI extreme + MACD confirmation + volume spike
         if signal.rsi_extreme and signal.macd_crossover:
             return True
@@ -162,7 +162,7 @@ class UniverseScreener:
     def _apply_liquidity_filter(
         self, candidates: list[UniverseCandidate]
     ) -> list[UniverseCandidate]:
-        """Filter candidates by liquidity (top percentile by volume)."""
+        """LEGACY (DISABLED): liquidity filter (top percentile by volume)."""
         if not candidates:
             return []
         
@@ -189,7 +189,7 @@ class UniverseScreener:
     def _ensure_sector_diversity(
         self, candidates: list[UniverseCandidate]
     ) -> list[UniverseCandidate]:
-        """Ensure universe contains at least min_sectors different sectors."""
+        """LEGACY (DISABLED): ensure sector diversification."""
         min_sectors = self.settings.universe.min_sectors
         
         # Count sectors

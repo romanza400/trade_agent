@@ -115,6 +115,9 @@ def _parse_rss_items(xml_text: str, source: str, days_back: int) -> list[NewsIte
 
 def _is_relevant_to_ticker(item: NewsItem, ticker: str) -> bool:
     """Check if a news item is relevant to a specific ticker."""
+    # Headlines API is already scoped to RUS:{ticker}; titles often omit the brand/ticker text.
+    if item.source.startswith("tradingview:"):
+        return True
     txt = f"{item.title} {item.body}".lower()
     terms = [ticker.lower()] + TICKER_ALIASES.get(ticker.upper(), [])
     return any(term in txt for term in terms)
