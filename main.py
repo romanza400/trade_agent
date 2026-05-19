@@ -57,6 +57,10 @@ def setup_logging(json_logs: bool = True, log_level: str = "INFO") -> None:
         level=getattr(logging, log_level.upper()),
         handlers=[handler],
     )
+    # Silence httpx INFO logs
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # Also silence the lower-level 'httpcore' logger
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 # Import packages after logging setup
