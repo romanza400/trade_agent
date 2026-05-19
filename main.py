@@ -344,6 +344,59 @@ class TradingBot:
 
         return list(buy_ranked) + promoted, sell_pool
 
+    async def _fallback_all_in_long(self, *, reason: str) -> None:
+        """
+        Fallback-сценарий: когда LLM не дала ни одного actionable решения по всему
+        universe (все skip → HOLD), бот всё равно остаётся «в рынке» и покупает
+        YDEX в лонг на весь доступный allocatable cash.
+
+        Сделано как отдельная ветка, чтобы не пересекаться с обычным ранжированием:
+        вызывается только из `_run_trading_cycle`, когда `ranked_items` пуст.
+
+        Учитывается дедлайн final_liquidation_at и наличие кэша.
+        """
+        fallback_ticker = "YDEX"
+        logger.warning(
+            "FALLBACK long activated (%s): no actionable LLM signals — "
+            "buying %s long with full allocatable cash",
+            reason,
+            fallback_ticker,
+        )
+
+        if self._is_past_final_liquidation():
+            logger.warning(
+                "Final liquidation deadline reached — skipping FALLBACK long"
+            )
+            return
+
+        fallback_cash = await self._get_rebalance_allocatable_cash()
+        if fallback_cash <= 0:
+            logger.warning(
+                "FALLBACK long skipped: no allocatable cash (%s)", fallback_cash
+            )
+            return
+
+        fallback_decision = TradeDecision(
+            ticker=fallback_ticker,
+            timestamp=datetime.now(tz=TZ),
+            action=DecisionAction.BUY,
+            confidence=0.5,
+            reason=(
+                f"FALLBACK long: all LLM decisions were skip/HOLD ({reason}) → "
+                f"buy {fallback_ticker} long with full allocatable cash"
+            ),
+        )
+
+        logger.info(
+            "FALLBACK long: opening %s with full allocatable cash=%s",
+            fallback_ticker,
+            fallback_cash,
+        )
+        await self._open_weighted_position(fallback_decision, fallback_cash)
+
+        self.portfolio.timestamp = datetime.now(tz=TZ)
+        self.db.save_portfolio_snapshot(self.portfolio)
+
     async def _run_trading_cycle(self) -> None:
         """
         Единый цикл:
@@ -451,7 +504,7 @@ class TradingBot:
 
         ranked_items.sort(key=lambda item: item[0], reverse=True)
         if not ranked_items:
-            logger.info("No actionable decisions in rebalance cycle")
+            await self._fallback_all_in_long(reason="all-skip")
             return
 
         # Top BUY first (including promoted weakest shorts if no LLM longs), затем SELL до лимита.
