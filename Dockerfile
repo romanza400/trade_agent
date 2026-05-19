@@ -18,6 +18,9 @@ COPY config/ ${APP_DIR}/config
 COPY pyproject.toml uv.lock  ${APP_DIR}
 
 RUN uv sync --no-python-downloads --no-cache --frozen --no-dev --no-editable
+# Explicitly install LightGBM for runtime boosting inference.
+# In hackathon CI images this wheel may be absent unless installed here.
+RUN ${APP_DIR}/.venv/bin/pip install --no-cache-dir lightgbm
 
 # Stage 2: Runtime
 FROM python:3.12-slim as runtime
