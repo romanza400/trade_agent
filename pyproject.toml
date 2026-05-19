@@ -19,6 +19,7 @@ dependencies = [
     "pyarrow>=24.0.0",
     "pytest>=9.0.3",
     "scikit-learn>=1.0",
+    "lightgbm>=4.0",
 ]
 
 [dependency-groups]

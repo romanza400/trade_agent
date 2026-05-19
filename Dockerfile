@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for MOEX Trading Bot
 # Stage 1: Build with uv
-FROM python:3.12-slim as builder
+FROM python:3.12-slim AS builder
 
 ARG APP_DIR=/app
 WORKDIR ${APP_DIR}
@@ -18,15 +18,17 @@ COPY config/ ${APP_DIR}/config
 COPY pyproject.toml uv.lock  ${APP_DIR}
 
 RUN uv sync --no-python-downloads --no-cache --frozen --no-dev --no-editable
-# Explicitly install LightGBM for runtime boosting inference.
-# In hackathon CI images this wheel may be absent unless installed here.
-RUN ${APP_DIR}/.venv/bin/pip install --no-cache-dir lightgbm
 
 # Stage 2: Runtime
-FROM python:3.12-slim as runtime
+FROM python:3.12-slim AS runtime
 
 ARG APP_DIR=/app
 WORKDIR ${APP_DIR}
+
+# libgomp1 is required by LightGBM at import time on slim images.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder $APP_DIR/.venv $APP_DIR/.venv
 
