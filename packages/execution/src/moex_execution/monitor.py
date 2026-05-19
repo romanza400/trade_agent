@@ -2,16 +2,18 @@
 
 import asyncio
 import logging
+import os
 from datetime import datetime
 from decimal import Decimal
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from moex_core import PortfolioState, Position, Settings, get_settings
 from moex_data import DatabaseManager, MoexISSClient
 from moex_risk import RiskManager
 
 logger = logging.getLogger(__name__)
-
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 
 class PositionMonitor:
     """
@@ -88,7 +90,7 @@ class PositionMonitor:
             return
         
         # Calculate position hours
-        now = datetime.now()
+        now = datetime.now(tz=TZ)
         position_hours = {
             p.ticker: (now - p.entry_time).total_seconds() / 3600
             for p in portfolio.positions
@@ -132,7 +134,7 @@ class PositionMonitor:
             return []
         
         # Calculate position hours
-        now = datetime.now()
+        now = datetime.now(tz=TZ)
         position_hours = {
             p.ticker: (now - p.entry_time).total_seconds() / 3600
             for p in portfolio.positions

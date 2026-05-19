@@ -17,11 +17,12 @@ from decimal import Decimal, ROUND_DOWN
 from enum import Enum
 from typing import Optional
 import os
+from zoneinfo import ZoneInfo
 
 import httpx
 
 logger = logging.getLogger(__name__)
-
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 
 class OrderSide(Enum):
     """Order side."""
@@ -178,7 +179,7 @@ class PaperBroker(BaseBroker):
                 average_price=Decimal("0"),
                 commission=Decimal("0"),
                 status=OrderStatus.REJECTED,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 message="Could not get market price",
             )
         
@@ -203,7 +204,7 @@ class PaperBroker(BaseBroker):
                 average_price=Decimal("0"),
                 commission=Decimal("0"),
                 status=OrderStatus.REJECTED,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 message="Paper: nothing to close at current virtual position",
             )
 
@@ -236,7 +237,7 @@ class PaperBroker(BaseBroker):
             "side": side.value,
             "shares": trade_shares,
             "price": float(fill_price),
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now(tz=TZ).isoformat(),
         })
         
         logger.info(
@@ -253,7 +254,7 @@ class PaperBroker(BaseBroker):
             average_price=fill_price.quantize(Decimal("0.01")),
             commission=commission.quantize(Decimal("0.01")),
             status=OrderStatus.FILLED,
-            timestamp=datetime.now(),
+            timestamp=datetime.now(tz=TZ),
             message="Paper trade executed",
             remaining_cash=self._cash,
         )
@@ -394,7 +395,7 @@ class ArenagoBroker(BaseBroker):
                 average_price=Decimal("0"),
                 commission=Decimal("0"),
                 status=OrderStatus.REJECTED,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 message="Invalid shares <= 0",
             )
 
@@ -435,7 +436,7 @@ class ArenagoBroker(BaseBroker):
                     average_price=Decimal("0"),
                     commission=Decimal("0"),
                     status=OrderStatus.REJECTED,
-                    timestamp=datetime.now(),
+                    timestamp=datetime.now(tz=TZ),
                     message="Close size rounds to zero lots",
                 )
         else:
@@ -456,7 +457,7 @@ class ArenagoBroker(BaseBroker):
                         average_price=Decimal("0"),
                         commission=Decimal("0"),
                         status=OrderStatus.REJECTED,
-                        timestamp=datetime.now(),
+                        timestamp=datetime.now(tz=TZ),
                         message="Shares rounded to zero lots",
                     )
             quantity_lots = shares // lot_size
@@ -496,7 +497,7 @@ class ArenagoBroker(BaseBroker):
                     average_price=Decimal("0"),
                     commission=Decimal("0"),
                     status=status,
-                    timestamp=datetime.now(),
+                    timestamp=datetime.now(tz=TZ),
                     message=error_msg,
                 )
 
@@ -541,7 +542,7 @@ class ArenagoBroker(BaseBroker):
                     average_price=price,
                     commission=commission.quantize(Decimal("0.01")),
                     status=OrderStatus.FILLED,
-                    timestamp=datetime.now(),
+                    timestamp=datetime.now(tz=TZ),
                     message=data.get("message", "Trade executed"),
                     remaining_cash=remaining_cash,
                 )
@@ -557,7 +558,7 @@ class ArenagoBroker(BaseBroker):
                 average_price=Decimal("0"),
                 commission=Decimal("0"),
                 status=OrderStatus.REJECTED,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 message=f"Unexpected response: {data}",
             )
 
@@ -572,7 +573,7 @@ class ArenagoBroker(BaseBroker):
                 average_price=Decimal("0"),
                 commission=Decimal("0"),
                 status=OrderStatus.REJECTED,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 message=f"HTTP error: {e}",
             )
         except Exception as e:
@@ -586,7 +587,7 @@ class ArenagoBroker(BaseBroker):
                 average_price=Decimal("0"),
                 commission=Decimal("0"),
                 status=OrderStatus.REJECTED,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 message=f"Error: {e}",
             )
     
