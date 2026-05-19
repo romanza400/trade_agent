@@ -592,10 +592,22 @@ class JudgeAgent:
 
         # ---------- Merge: apply Pass-2 revisions and build final TradeDecisions ----------
         final_decisions: list[TradeDecision] = []
+        # Rows for the consolidated Pass-2 summary table (one per ticker).
+        # Each row: (ticker, proba_up, tech_dir, p1_action, p1_conf, p2_action, p2_conf, delta_reason)
+        summary_rows: list[tuple[str, float, str, str, int, str, int, str]] = []
+
         for candidate in candidates:
             ticker = candidate.ticker
             if ticker in pass1_fallback_decisions:
-                final_decisions.append(pass1_fallback_decisions[ticker])
+                fb = pass1_fallback_decisions[ticker]
+                signal = boosting_signals.get(ticker)
+                proba_up = float(signal.proba_up) if signal else 0.5
+                summary_rows.append(
+                    (ticker, proba_up, candidate.direction.value,
+                     "fallback", int(fb.confidence * 10), "fallback",
+                     int(fb.confidence * 10), "rule-based (Pass-1 LLM failed)")
+                )
+                final_decisions.append(fb)
                 continue
 
             news_decision = next(
@@ -613,11 +625,26 @@ class JudgeAgent:
                 )
                 continue
 
+            signal = boosting_signals.get(ticker)
+            proba_up = float(signal.proba_up) if signal else 0.5
+            tech_sig = (
+                technical_signals.get(ticker)
+                if technical_signals is not None
+                else None
+            )
+            tech_dir = tech_sig.direction.value if tech_sig else candidate.direction.value
+
             revision = reviewed.get(ticker)
             if revision is None:
                 # No Pass-2 revision — keep Pass 1 verbatim.
                 final_decisions.append(
                     self._news_decision_to_trade(candidate, news_decision)
+                )
+                summary_rows.append(
+                    (ticker, proba_up, tech_dir,
+                     news_decision.action, int(news_decision.confidence),
+                     news_decision.action, int(news_decision.confidence),
+                     "без пересмотра (Pass-2 не вернул запись)")
                 )
                 continue
 
@@ -637,8 +664,10 @@ class JudgeAgent:
                 candidate, revised_news, extra_reason=extra
             )
             logger.info(
-                "REBALANCE pass2 %s: %s/%s → %s/%s (%s)",
+                "REBALANCE pass2 %s proba_up=%.3f tech=%s: %s/%s → %s/%s (%s)",
                 ticker,
+                proba_up,
+                tech_dir,
                 news_decision.action,
                 news_decision.confidence,
                 revision.action,
@@ -646,6 +675,14 @@ class JudgeAgent:
                 revision.delta_reason or "no reason",
             )
             final_decisions.append(trade_decision)
+            summary_rows.append(
+                (ticker, proba_up, tech_dir,
+                 news_decision.action, int(news_decision.confidence),
+                 revision.action, int(revision.confidence),
+                 revision.delta_reason or "")
+            )
+
+        self._log_pass2_summary_table(summary_rows)
 
         # Log summary like batch_decide_with_llm
         buys = sum(1 for d in final_decisions if d.action == DecisionAction.BUY)
@@ -658,6 +695,37 @@ class JudgeAgent:
             len(pass1_pairs), len(pass1_fallback_decisions), len(reviewed),
         )
         return final_decisions
+
+    @staticmethod
+    def _log_pass2_summary_table(
+        rows: list[tuple[str, float, str, str, int, str, int, str]],
+    ) -> None:
+        """
+        Log a single consolidated Pass-2 review table (sorted by p2 confidence desc).
+
+        Each row: (ticker, proba_up, tech_dir, p1_action, p1_conf, p2_action, p2_conf, delta_reason).
+        """
+        if not rows:
+            return
+
+        sorted_rows = sorted(rows, key=lambda r: (r[6], r[1]), reverse=True)
+        header = (
+            f"{'#':>2}  {'ticker':<6}  {'proba_up':>8}  {'tech':<8}  "
+            f"{'p1->p2 action':<16}  {'p1->p2 conf':<12}  {'Δ':>3}  delta_reason"
+        )
+        lines = ["REBALANCE pass2 summary (sorted by pass2_confidence desc):", header]
+        for rank, (ticker, proba_up, tech_dir, p1a, p1c, p2a, p2c, reason) in enumerate(
+            sorted_rows, start=1
+        ):
+            delta = p2c - p1c
+            delta_str = f"{delta:+d}" if delta != 0 else " 0"
+            action_str = f"{p1a:>5}->{p2a:<5}"
+            conf_str = f"{p1c:>2}->{p2c:<2}"
+            lines.append(
+                f"{rank:>2}  {ticker:<6}  {proba_up:>8.3f}  {tech_dir:<8}  "
+                f"{action_str:<16}  {conf_str:<12}  {delta_str:>3}  {reason}"
+            )
+        logger.info("\n".join(lines))
 
     def _build_technical_context(
         self,
