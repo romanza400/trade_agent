@@ -463,7 +463,7 @@ class TradingBot:
             logger.info(
                 f"[NEWS CHECK] IMOEX CONTEXT: {json.dumps(imoex_context, ensure_ascii=False)}"
             )
-        decisions = self.judge.batch_decide_with_llm(
+        decisions = self.judge.batch_decide_with_llm_two_pass(
             candidates=candidates,
             boosting_signals=boosting_signals,
             current_prices=prices_float,

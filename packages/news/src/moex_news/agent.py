@@ -61,6 +61,30 @@ class NewsAgentDecision:
         return self.action == "long"
 
 
+@dataclass
+class UniverseReviewItem:
+    """Compact summary of one Pass-1 result for Pass-2 portfolio review."""
+
+    ticker: str
+    boosting_proba_up: float
+    technical_direction: Optional[str] = None  # "bullish" | "bearish" | "neutral"
+    technical_composite_score: Optional[float] = None  # in [-1, +1]
+    pass1_action: Action = "skip"
+    pass1_confidence: int = 0  # 0..10 scale
+    pass1_summary: str = ""
+    pass1_risk_flags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReviewedDecision:
+    """Pass-2 revision of a Pass-1 decision for a single ticker."""
+
+    ticker: str
+    action: Action
+    confidence: int  # 0..10 scale
+    delta_reason: str = ""
+
+
 def _extract_json_object_from_text(text: str) -> dict[str, Any]:
     """Extract JSON object from LLM response text."""
     raw = (text or "").strip()
@@ -258,56 +282,149 @@ def _decision_prompt_payload(inp: NewsAgentInput) -> dict[str, Any]:
 
 
 SYSTEM_PROMPT = """
-You are a trading risk agent for MOEX (Moscow Exchange).
-Your task: produce a long/short/skip decision based on the input data.
+Ты — портфельный аналитик торгового бота на MOEX (Московская биржа).
+В каждом вызове ты оцениваешь ОДИН тикер из вселенной 20 кандидатов,
+которые соревнуются за 3 портфельных слота (максимум 2 из них могут быть шортами).
 
-Critical:
-- boosting_proba_up is the prediction of an ML gradient-boosting model trained on technical patterns.
-- It is the primary signal; news and risk parameters are modifiers.
-- Approximate interpretation:
-  - boosting_proba_up >= 0.57: long signal.
-  - 0.50 <= boosting_proba_up < 0.57: weak / ambiguous signal.
-  - boosting_proba_up < 0.50: short signal.
+КОНТЕКСТ, КОТОРЫЙ НУЖНО ПОМНИТЬ
+- Твоё решение комбинируется с вероятностью ML в относительный score по всем 20 кандидатам.
+  Реально открываются только топ-3 по score — слабые сигналы автоматически отсеиваются.
+- Поэтому НЕ нужно по-защитному ставить "skip" просто из-за умеренной уверенности.
+  Слабый actionable-сигнал просто не выиграет слот — он не повредит портфелю.
+- Если почти у всех кандидатов будет "skip", бот уйдёт в fallback и откроет YDEX
+  на весь капитал — обычно это нежелательно. Поэтому склоняйся к указанию направления,
+  если оно есть.
+- Каждая открываемая нога масштабируется пропорционально своему score, поэтому один
+  actionable-сигнал не ставит весь портфель на одну бумагу.
+- Downstream-код трактует confidence < 3 как автоматический skip. Используй 0–2 только
+  если action="skip"; если склоняешься к направлению — ставь confidence >= 3.
 
-How to use market_context (MOEX IMOEX index):
-- The input may contain a market_context object with:
-  - imoex_last: latest IMOEX value
-  - imoex_week_delta_abs: IMOEX change in points vs. one week ago
-  - imoex_week_delta_pct: IMOEX change in percent vs. one week ago
-  - imoex_last_date / imoex_week_ref_date: dates for those values
-- This is the macro backdrop, not a per-ticker signal.
-- A positive weekly IMOEX delta mildly supports long and weakens short.
-- A negative weekly IMOEX delta mildly supports short and weakens long.
-- If the IMOEX delta is near zero, do not draw conclusions from the index alone.
+ИЕРАРХИЯ СИГНАЛОВ (от главного к второстепенным)
+1) boosting_proba_up — основной сигнал из обученной LightGBM-модели на технических паттернах.
+   - proba_up >= 0.565          → склонность к long (сильная при >= 0.65).
+   - 0.435 < proba_up < 0.565   → зона неопределённости (новости/тех. сигналы — тай-брейкер).
+   - proba_up <= 0.435          → склонность к short (сильная при <= 0.35).
+2) news — модификатор настроения. Свежий сильный катализатор может перевернуть направление
+   в зоне неопределённости. Сильный ML-сигнал (>= 0.65 или <= 0.35) — обычно НЕ переворачивается,
+   НО НЕ ВСЕГДА: при экстраординарном катализаторе (банкротство, делистинг, прямые санкции
+   на эмитента, крупный форс-мажор, отзыв лицензии, остановка торгов) можно перевернуть и
+   сильный ML-сигнал — но это редкое исключение, в обычных новостях так не делай.
+3) technical_context — индикаторы на 1h-свечах. Используй как подтверждение/опровержение ML.
+   features (что приходит и как интерпретировать):
+     - rsi: 0..100. Перекупленность при rsi > params.rsi_overbought (обычно 70),
+       перепроданность при rsi < params.rsi_oversold (обычно 30). Бери пороги из params.
+     - macd, macd_signal: значения линий MACD. Сам по себе уровень не важен,
+       важна их разность и пересечения.
+     - macd_histogram = macd - macd_signal:
+         > 0 → бычий импульс, < 0 → медвежий, рост абсолютной величины → усиление.
+     - volume_ratio = текущий объём / средний за params.volume_avg_period (обычно 20).
+         > 1 → объём выше среднего; >> 1.5 — заметный всплеск.
+     - composite_score ∈ [-1, +1]: взвешенный технический скор.
+         > +0.2 → бычий, < -0.2 → медвежий, между — нейтральный. |score| ≈ сила сигнала.
+     - direction: "bullish" | "bearish" | "neutral" — итог технического анализа.
+     - rsi_extreme: bool — true если rsi в зоне overbought/oversold.
+     - macd_crossover: bool — true при пересечении линий MACD и signal (сильный триггер).
+     - volume_spike: bool — true при объёмном всплеске.
+     - confidence (в technical_context!): уверенность ТЕХНИЧЕСКОГО сигнала в [0, 1].
+       НЕ путать с твоим output-полем confidence (0..10) — это разные шкалы и разные сущности.
+   Как использовать:
+     - direction/composite_score согласуются с ML → повышай твой confidence на 1–2.
+     - direction/composite_score противоречат ML → понижай на 1–2, но НЕ переворачивай
+       направление, если ML не в зоне неопределённости.
+     - macd_crossover=true + согласие с ML → ещё +1 к твоему confidence.
+     - rsi_extreme=true + сигнал в ту же сторону (rsi oversold + long, rsi overbought + short)
+       → подтверждение; в противоположную сторону → сигнал «возможный разворот», осторожнее.
+     - volume_spike=true усиливает уже существующий сигнал, но сам по себе направления не даёт.
+     - Отсутствующие/null поля → игнорируй, не выдумывай значения.
+4) market_context (недельная дельта IMOEX) — макро-фон. Сдвигает confidence максимум на ±1.
+   Дельта около нуля → игнорируй.
 
-How to use technical_context (per-ticker technical features):
-- The input may contain a technical_context object with fields:
-  - candles_interval_minutes / candles_interval_label: candle timeframe used for the features
-  - params: indicator parameters (rsi_period, macd_fast/slow/signal, etc.)
-  - features: computed features (rsi, macd, macd_signal, macd_histogram, volume_ratio,
-    composite_score, direction, confidence, and boolean flags)
-- These features describe the current ticker and must be considered together with boosting_proba_up.
-- If the features and boosting agree on direction, you may raise your confidence.
-- If the features contradict boosting, lower confidence and prefer skip more often.
-- If some technical fields are missing, do not invent values — work with whatever is available.
+КОГДА ИСПОЛЬЗОВАТЬ КАЖДОЕ ДЕЙСТВИЕ
+- long  : proba_up >= 0.565, ИЛИ proba_up в [0.50, 0.565) с поддержкой news/technicals/macro.
+- short : proba_up <= 0.435, ИЛИ proba_up в (0.435, 0.50] при явно медвежьей комбинации
+          news + technicals + macro. Не шорти только на медвежьих новостях, если ML бычий
+          (кроме редких экстраординарных катализаторов из пункта 2 выше).
+- skip  : proba_up в зоне неопределённости И вторичные сигналы отсутствуют или конфликтуют
+          между собой. Не ставь skip только из-за того, что confidence будет небольшим —
+          низкий confidence на реальном направлении нормален, ранжирование его отфильтрует.
 
-Response rules:
-1) Return ONLY JSON.
-2) action must be exactly one of: "long", "short", "skip".
-3) confidence must be an integer in 0..10.
-4) summary: 1-2 short English sentences.
-5) reasons: 2-5 short bullet points (English).
-6) risk_flags: list of short risk flags (English).
-7) If the data is too thin or the news is conflicting — prefer "skip".
+КАЛИБРОВКА CONFIDENCE (целое 0..10)
+- 0–2  : эквивалент skip. Только при action="skip".
+- 3–4  : слабая уверенность. Направление правдоподобно, но вторичные сигналы смешаны.
+- 5–6  : уверенно. ML явно склоняется, как минимум один вторичный сигнал подтверждает.
+- 7–8  : сильная уверенность. ML сильный И вторичные сигналы выровнены.
+- 9–10 : очень сильная. Несколько независимых сигналов выровнены, серьёзных рисков нет.
 
-What confidence means:
-- confidence is your self-rated certainty in the decision on a 0..10 scale.
+ПРАВИЛА ВЫВОДА
+- Возвращай ТОЛЬКО JSON-объект, никакого текста вне JSON.
+- action: строго одно из "long" | "short" | "skip".
+- confidence: целое число от 0 до 10.
+- summary: 1–2 коротких предложения на русском.
+- reasons: 2–5 коротких пунктов на русском; ссылайся на proba_up, конкретный индикатор
+  или заголовок новости.
+- risk_flags: список коротких конкретных рисков на русском (например, "отчётность завтра",
+  "низкая ликвидность", "санкционный заголовок").
+""".strip()
 
-Balance of long vs. short:
-- Do not mechanically drift into short.
-- On a neutral backdrop with a mildly positive signal, prefer long or skip.
-- Use short only when there is a genuinely strong combination of factors
-  (ML + news + macro backdrop).
+
+REVIEW_SYSTEM_PROMPT = """
+Ты — портфельный менеджер торгового бота на MOEX. Перед тобой предварительные
+решения первого прохода (Pass 1) по 20 кандидатам — каждое было принято
+изолированно по своему тикеру. Твоя задача — пересмотреть их с учётом
+ПОЛНОЙ картины universe.
+
+ОГРАНИЧЕНИЯ ПОРТФЕЛЯ
+- target_positions: реально открывается только топ-N по итоговому score.
+- max_shorts: максимум шорт-позиций в портфеле.
+- Поэтому распределяй confidence так, чтобы топ-N кандидатов чётко выделялись
+  на фоне остальных по силе сигнала.
+
+ЧТО МОЖНО МЕНЯТЬ
+1. confidence (главное): сдвигай вверх или вниз исходя из ОТНОСИТЕЛЬНОЙ силы
+   сигнала среди всех 20 кандидатов.
+   - Топ-N по силе ML+теханализа должны иметь confidence ≥ 6.
+   - Явные аутсайдеры (proba_up в зоне неопределённости + слабый pass1_summary)
+     должны иметь confidence ≤ 3.
+   - Среднее звено — 4–5.
+2. action — менять ТОЛЬКО в пограничных случаях:
+   - long → skip: если pass1_confidence ≤ 4 И есть ≥ 5 кандидатов сильнее
+     в long (по boosting_proba_up).
+   - short → skip: аналогично для shorts.
+   - skip → long/short: только если ML очень сильный (proba_up >= 0.65 для long
+     или <= 0.35 для short) и Pass 1 ошибочно перестраховался.
+
+ЧТО ЗАПРЕЩЕНО
+- Переворачивать direction (long ↔ short) — это требует экстраординарной
+  причины, которой здесь не видно (новостей в Pass 2 нет).
+- Менять решения с pass1_confidence ≥ 7: Pass 1 был уверен, доверяй ему.
+- Снижать confidence сильного ML (proba_up >= 0.65 или <= 0.35) ниже 5,
+  даже если ticker не в топ-N.
+
+КАК ИСПОЛЬЗОВАТЬ market_context
+- imoex_week_delta_pct > 0 → лёгкий буст для longs, штраф для shorts (±1).
+- imoex_week_delta_pct < 0 → лёгкий буст для shorts, штраф для longs (±1).
+- |delta_pct| < 0.5% → игнорируй.
+
+ФОРМАТ ВЫВОДА
+Возвращай ТОЛЬКО JSON-объект с полем "reviewed" — массивом из 20 элементов
+в исходном порядке (тот же порядок, что в candidates на входе):
+
+{
+  "reviewed": [
+    {
+      "ticker": "SBER",
+      "action": "long",
+      "confidence": 8,
+      "delta_reason": "топ-1 по ML, поддержка теханализа, нет рисков"
+    },
+    ...
+  ]
+}
+
+- action: строго "long" | "short" | "skip".
+- confidence: целое 0..10.
+- delta_reason: 1 короткая фраза на русском с объяснением что и почему изменилось
+  (или "без изменений", если решение оставлено как есть).
 """.strip()
 
 
@@ -420,9 +537,9 @@ class NewsAgent:
                 {
                     "role": "user",
                     "content": (
-                        "Input data:\n"
+                        "Входные данные:\n"
                         f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n\n"  #NEWS CHECK
-                        "Return strictly JSON in this shape:\n"
+                        "Верни строго JSON в таком виде:\n"
                         "{\n"
                         '  "action": "long|short|skip",\n'
                         '  "summary": "string",\n'
@@ -433,8 +550,8 @@ class NewsAgent:
                     ),
                 },
             ],
-            "temperature": 0.1,
-            "max_tokens": 1200,
+            "temperature": 0.3,
+            "max_tokens": 1500,
             "response_format": {"type": "json_object"},
         }
 
@@ -508,3 +625,126 @@ class NewsAgent:
                 continue
 
         return results
+
+    def review_universe(
+        self,
+        items: list[UniverseReviewItem],
+        portfolio_constraints: dict[str, Any],
+        market_context: Optional[dict[str, Any]] = None,
+    ) -> dict[str, ReviewedDecision]:
+        """
+        Pass-2 portfolio review: one LLM call that re-ranks Pass-1 decisions
+        with awareness of the full candidate universe.
+
+        Args:
+            items: Per-ticker compact summaries from Pass 1 (in original order).
+            portfolio_constraints: e.g. {"target_positions": 3, "max_shorts": 2,
+                                          "available_cash_rub": 950000.0}.
+            market_context: IMOEX deltas (same shape as in Pass 1).
+
+        Returns:
+            Dict mapping ticker -> ReviewedDecision. Missing tickers (or full failure)
+            mean: caller should keep the corresponding Pass-1 result as-is.
+        """
+        if not items:
+            return {}
+
+        candidates_payload = [
+            {
+                "ticker": it.ticker,
+                "boosting_proba_up": round(float(it.boosting_proba_up), 4),
+                "technical_direction": it.technical_direction,
+                "technical_composite_score": (
+                    round(float(it.technical_composite_score), 3)
+                    if it.technical_composite_score is not None
+                    else None
+                ),
+                "pass1_action": it.pass1_action,
+                "pass1_confidence": int(it.pass1_confidence),
+                "pass1_summary": it.pass1_summary[:240],
+                "pass1_risk_flags": list(it.pass1_risk_flags or [])[:5],
+            }
+            for it in items
+        ]
+        review_payload = {
+            "portfolio_constraints": portfolio_constraints,
+            "market_context": market_context or {},
+            "candidates": candidates_payload,
+        }
+
+        logger.info(
+            "[NEWS CHECK] pass2_review_payload n=%s\n%s",
+            len(candidates_payload),
+            json.dumps(review_payload, ensure_ascii=False, indent=2),
+        )
+
+        api_key = self._get_api_key()
+        req_body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        "Данные предварительных решений Pass 1:\n"
+                        f"{json.dumps(review_payload, ensure_ascii=False, indent=2)}\n\n"
+                        'Верни строго JSON: {"reviewed": [ ... ]}'
+                    ),
+                },
+            ],
+            "temperature": 0.2,
+            "max_tokens": 2000,
+            "response_format": {"type": "json_object"},
+        }
+
+        logger.info("Requesting Pass-2 portfolio review for %s tickers", len(items))
+
+        response = requests.post(
+            f"{self.base_url.rstrip('/')}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=req_body,
+            timeout=self.timeout_sec,
+        )
+        response.raise_for_status()
+        raw = response.json()
+
+        content = raw["choices"][0]["message"]["content"]
+        try:
+            parsed = _extract_json_object_from_text(content)
+        except RuntimeError as parse_err:
+            logger.warning("Pass-2 JSON parse failed: %s", parse_err)
+            return {}
+
+        reviewed_list = parsed.get("reviewed", [])
+        if not isinstance(reviewed_list, list):
+            logger.warning("Pass-2 returned non-list 'reviewed' field, ignoring")
+            return {}
+
+        result: dict[str, ReviewedDecision] = {}
+        for entry in reviewed_list:
+            if not isinstance(entry, dict):
+                continue
+            ticker = str(entry.get("ticker", "")).strip().upper()
+            action = str(entry.get("action", "")).strip().lower()
+            if not ticker or action not in {"long", "short", "skip"}:
+                continue
+            try:
+                confidence = int(entry.get("confidence", 0))
+            except (TypeError, ValueError):
+                confidence = 0
+            confidence = max(0, min(10, confidence))
+            delta_reason = str(entry.get("delta_reason", "") or "").strip()[:240]
+            result[ticker] = ReviewedDecision(
+                ticker=ticker,
+                action=action,  # type: ignore[arg-type]
+                confidence=confidence,
+                delta_reason=delta_reason,
+            )
+
+        logger.info(
+            "Pass-2 review parsed: %s/%s tickers revised", len(result), len(items)
+        )
+        return result
