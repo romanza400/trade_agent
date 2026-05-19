@@ -2,8 +2,10 @@
 # BORROWED: Integrated with boosting model from team-40-romalev
 
 import logging
+import os
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -18,6 +20,8 @@ from moex_data import MoexISSClient, OHLCVStorage
 from moex_signals import TechnicalAnalyzer
 
 logger = logging.getLogger(__name__)
+
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 
 # Lazy import to avoid circular dependency
 _boosting_predictor = None
@@ -124,7 +128,7 @@ class TechnicalSignalAgent:
                 
                 signal = BoostingSignal(
                     ticker=candidate.ticker,
-                    timestamp=datetime.now(),
+                    timestamp=datetime.now(tz=TZ),
                     proba_up=prediction.proba_up,
                     pred_up=prediction.pred_up,
                     signal_strength=prediction.signal_strength,
@@ -201,7 +205,7 @@ class TechnicalSignalAgent:
             
             return BoostingSignal(
                 ticker=ticker,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 proba_up=prediction.proba_up,
                 pred_up=prediction.pred_up,
                 signal_strength=prediction.signal_strength,

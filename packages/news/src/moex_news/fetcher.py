@@ -9,16 +9,18 @@ Filters news by ticker relevance.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional
 from xml.etree import ElementTree as ET
+from zoneinfo import ZoneInfo
 
 import requests
 
 logger = logging.getLogger(__name__)
-
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 
 def _log_parsed_news(item: NewsItem) -> None:  #NEWS CHECK
     logger.info(  #NEWS CHECK
@@ -69,7 +71,7 @@ TICKER_ALIASES = {
 def _parse_rss_items(xml_text: str, source: str, days_back: int) -> list[NewsItem]:
     """Parse RSS XML into NewsItem list."""
     out: list[NewsItem] = []
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
+    cutoff = datetime.now(tz=TZ) - timedelta(days=days_back)
     
     try:
         root = ET.fromstring(xml_text)
@@ -90,12 +92,12 @@ def _parse_rss_items(xml_text: str, source: str, days_back: int) -> list[NewsIte
             try:
                 dt = parsedate_to_datetime(pub_raw)
                 if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
+                    dt = dt.replace(tzinfo=TZ)
             except Exception:
                 dt = None
         
         if dt is None:
-            dt = datetime.now(timezone.utc)
+            dt = datetime.now(tz=TZ)
         
         if dt < cutoff:
             continue
@@ -184,16 +186,16 @@ def fetch_ticker_news(
         resp.raise_for_status()
         payload = resp.json()
         tv_window_days = tv_days_back if tv_days_back is not None else days_back
-        cutoff = datetime.now(timezone.utc) - timedelta(days=tv_window_days)
+        cutoff = datetime.now(tz=TZ) - timedelta(days=tv_window_days)
         
         for item in payload.get("items", []):
             title = str(item.get("title") or "").strip()
             if not title:
                 continue
             try:
-                dt = datetime.fromtimestamp(int(item.get("published", 0)), tz=timezone.utc)
+                dt = datetime.fromtimestamp(int(item.get("published", 0)), tz=TZ)
             except Exception:
-                dt = datetime.now(timezone.utc)
+                dt = datetime.now(tz=TZ)
             if dt < cutoff:
                 continue
             story_path = str(item.get("storyPath") or "")

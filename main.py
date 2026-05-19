@@ -15,15 +15,18 @@ BORROWED: Integrated with ML boosting model and LLM news agent from team-40-roma
 import asyncio
 import json
 import logging
+import os
 import signal
 import sys
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 LOG_SEPARATOR = "=" * 60
 # Configure logging first
 def setup_logging(json_logs: bool = True, log_level: str = "INFO") -> None:
@@ -32,7 +35,7 @@ def setup_logging(json_logs: bool = True, log_level: str = "INFO") -> None:
     class JsonFormatter(logging.Formatter):
         def format(self, record):
             log_obj = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(tz=TZ).isoformat(),
                 "level": record.levelname,
                 "logger": record.name,
                 "message": record.getMessage(),
@@ -101,7 +104,7 @@ def _complete_boosting_for_llm(
             px = 1.0
         out[c.ticker] = BoostingSignal(
             ticker=c.ticker,
-            timestamp=datetime.now(),
+            timestamp=datetime.now(tz=TZ),
             proba_up=0.5,
             pred_up=False,
             signal_strength=0.0,
@@ -160,7 +163,7 @@ class TradingBot:
         if self.portfolio is None:
             logger.info("Creating new portfolio state")
             self.portfolio = PortfolioState(
-                timestamp= datetime.now(timezone.utc),
+                timestamp= datetime.now(tz=TZ),
                 cash=self.settings.trading.total_capital,
                 peak_equity=self.settings.trading.total_capital,
                 positions=[],
@@ -180,8 +183,10 @@ class TradingBot:
         Один полный цикл: закрыть все позиции у брокера → скрининг → бустинг → LLM →
         взвешенный набор до rebalance_top_n (см. _run_trading_cycle).
         """
-        logger.info("%s\nStarting trading cycle\n%s", LOG_SEPARATOR, LOG_SEPARATOR)
-        cycle_start = datetime.now()
+        cycle_start = datetime.now(tz=TZ)
+        logger.info(LOG_SEPARATOR)
+        logger.info("Starting trading cycle at '%s'", cycle_start)
+        logger.info(LOG_SEPARATOR)
         # is_open = await self.executor.is_market_open()
         is_open = True  # TODO temporary for testing
         if not is_open:
@@ -193,10 +198,10 @@ class TradingBot:
         if self.portfolio.total_equity > self.portfolio.peak_equity:
             self.portfolio.peak_equity = self.portfolio.total_equity
 
-        self.portfolio.timestamp = datetime.now()
+        self.portfolio.timestamp = datetime.now(tz=TZ)
         self.db.save_portfolio_snapshot(self.portfolio)
 
-        cycle_duration = (datetime.now() - cycle_start).total_seconds()
+        cycle_duration = (datetime.now(tz=TZ) - cycle_start).total_seconds()
         logger.info(
             f"Cycle complete in {cycle_duration:.1f}s | "
             f"Equity: {self.portfolio.total_equity} | "
@@ -347,7 +352,7 @@ class TradingBot:
         3) Взвешенный вход в rebalance_top_n ног с лимитом шортов.
         """
         logger.info("Trading cycle: flatten → screen → LLM → weighted allocate")
-        rebalance_cycle_id = datetime.now(timezone.utc).isoformat()
+        rebalance_cycle_id = datetime.now(tz=TZ).isoformat()
         logger.info(
             "REBALANCE_FULL_CYCLE cycle_id=%s — полный прогон: flatten→скринер→бустинг→"
             "LLM по каждому кандидату→ранг; synthetic_long=%s",
@@ -569,7 +574,7 @@ class TradingBot:
             )
             await self._open_weighted_position(decision, allocation)
 
-        self.portfolio.timestamp = datetime.now()
+        self.portfolio.timestamp = datetime.now(tz=TZ)
         self.db.save_portfolio_snapshot(self.portfolio)
 
     async def _get_rebalance_allocatable_cash(self) -> Decimal:
@@ -624,7 +629,7 @@ class TradingBot:
             False если остались позиции (логируется в цикле; взвешенный вход не блокируется).
         """
         logger.info(f"{log_prefix}: Fetching broker positions for full flatten")
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.now(tz=TZ)
 
         async def _flatten_one_ticker_flat_shot(ticker: str, qty: int) -> None:
             current_price = await self.moex_client.get_current_price(ticker)
@@ -748,7 +753,8 @@ class TradingBot:
         dl = self._final_liquidation_dt()
         if dl is None:
             return False
-        return datetime.now(timezone.utc) >= dl.astimezone(timezone.utc)
+        # return datetime.now(timezone.utc) >= dl.astimezone(timezone.utc)
+        return datetime.now(tz=TZ) >= dl.astimezone(tz=TZ)
 
     async def _perform_final_liquidation(self) -> None:
         """
@@ -795,13 +801,13 @@ class TradingBot:
                 tails,
             )
 
-        self.portfolio.timestamp = datetime.now()
+        self.portfolio.timestamp = datetime.now(tz=TZ)
         self.db.save_portfolio_snapshot(self.portfolio)
         self.request_shutdown()
 
     async def _refresh_local_positions_from_broker(self) -> None:
         """Выровнять self.portfolio.positions по снимку брокера (для лимитов и учёта хвостов)."""
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.now(tz=TZ)
         snap = await self.executor.sync_positions_with_broker()
         self.portfolio.positions = []
         for ticker, raw_q in snap.items():
@@ -830,7 +836,7 @@ class TradingBot:
         q = int(snap.get(t, 0))
         if q == 0:
             return
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.now(tz=TZ)
         px = await self.moex_client.get_current_price(t)
         if px is None:
             logger.warning(f"REBALANCE reconcile: нет цены для {t}, пропуск переворота")
@@ -939,7 +945,7 @@ class TradingBot:
 
     def _next_cycle_timeout_seconds(self) -> int:
         """Пауза до следующего цикла: тестовые минуты или rebalance_day_pattern (дни)."""
-        now_local = datetime.now().astimezone()
+        now_local = datetime.now(tz=TZ).astimezone()
         test_minutes = int(self.settings.schedule.rebalance_test_interval_minutes)
         if test_minutes > 0:
             target = now_local + timedelta(minutes=test_minutes)
@@ -1029,7 +1035,7 @@ class TradingBot:
                     await self._perform_final_liquidation()
                     break
 
-                now_local = datetime.now().astimezone()
+                now_local = datetime.now(tz=TZ).astimezone()
                 if not self._is_within_market_window(now_local):
                     next_start = self._next_market_window_start(now_local)
                     wait_seconds = max(
@@ -1096,8 +1102,8 @@ class TradingBot:
         dl = self._final_liquidation_dt()
         if dl is None:
             return seconds
-        now_utc = datetime.now(timezone.utc)
-        secs_to_dl = (dl.astimezone(timezone.utc) - now_utc).total_seconds()
+        now_utc = datetime.now(tz=TZ)
+        secs_to_dl = (dl.astimezone(tz=TZ) - now_utc).total_seconds()
         if secs_to_dl <= 0:
             return 30
         clamped = min(seconds, int(secs_to_dl))
@@ -1120,7 +1126,7 @@ class TradingBot:
         
         # Save final portfolio state
         if self.portfolio:
-            self.portfolio.timestamp = datetime.now()
+            self.portfolio.timestamp = datetime.now(tz=TZ)
             self.db.save_portfolio_snapshot(self.portfolio)
         
         # Close connections

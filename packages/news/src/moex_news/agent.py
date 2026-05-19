@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -21,6 +22,7 @@ from moex_news.fetcher import NewsItem, fetch_ticker_news
 
 logger = logging.getLogger(__name__)
 
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 Action = Literal["long", "short", "skip"]
 
 
@@ -464,7 +466,7 @@ class NewsAgent:
             "model": self.model,
             "usage": raw.get("usage", {}),
             "news_count": len(news),
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "generated_at_utc": datetime.now(tz=TZ).isoformat(),
         }
 
         logger.info(

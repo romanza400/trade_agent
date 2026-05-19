@@ -35,6 +35,7 @@ ENV VIRTUAL_ENV="${APP_DIR}/.venv"
 ENV PATH="${APP_DIR}/.venv/bin:${PATH}"
 ENV PYTHONUNBUFFERED=1
 ENV CONFIG_PATH=${APP_DIR}/config/settings.yaml
+ENV TZ="Europe/Moscow"
 
 RUN mkdir -p /data && chown 999:999 /data
 

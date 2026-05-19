@@ -2,8 +2,10 @@
 # BORROWED: Integrated with LLM-based news agent from team-40-romalev
 
 import logging
+import os
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from moex_core import (
     BoostingSignal,
@@ -18,7 +20,7 @@ from moex_core import (
 )
 
 logger = logging.getLogger(__name__)
-
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 # Lazy import to avoid circular dependency
 _news_agent = None
 
@@ -137,7 +139,7 @@ class JudgeAgent:
             
             trade_decision = TradeDecision(
                 ticker=candidate.ticker,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 action=action,
                 confidence=decision.confidence / 10.0,  # Scale 0-10 to 0-1
                 reason="; ".join(reasons),
@@ -189,7 +191,7 @@ class JudgeAgent:
         
         decision = TradeDecision(
             ticker=candidate.ticker,
-            timestamp=datetime.now(),
+            timestamp=datetime.now(tz=TZ),
             action=action,
             confidence=min(1.0, confidence),
             reason="; ".join(reasons),
@@ -231,7 +233,7 @@ class JudgeAgent:
         
         decision = TradeDecision(
             ticker=candidate.ticker,
-            timestamp=datetime.now(),
+            timestamp=datetime.now(tz=TZ),
             action=action,
             confidence=confidence,
             reason=reason,
@@ -398,7 +400,7 @@ class JudgeAgent:
                 )
                 signal = BoostingSignal(
                     ticker=candidate.ticker,
-                    timestamp=datetime.now(),
+                    timestamp=datetime.now(tz=TZ),
                     proba_up=0.5,
                     pred_up=False,
                     signal_strength=0.0,

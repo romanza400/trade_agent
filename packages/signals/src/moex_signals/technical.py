@@ -1,8 +1,10 @@
 """Technical analysis using pandas-ta indicators."""
 
 import logging
+import os
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -11,7 +13,7 @@ import pandas_ta as ta
 from moex_core import Settings, SignalDirection, TechnicalSignal, get_settings
 
 logger = logging.getLogger(__name__)
-
+TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 
 class TechnicalAnalyzer:
     """
@@ -93,7 +95,7 @@ class TechnicalAnalyzer:
             )
             return TechnicalSignal(
                 ticker=ticker,
-                timestamp=datetime.now(),
+                timestamp=datetime.now(tz=TZ),
                 direction=direction,
                 confidence=confidence,
                 rsi=rsi,
