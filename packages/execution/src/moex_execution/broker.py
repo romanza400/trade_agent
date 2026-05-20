@@ -351,12 +351,9 @@ class ArenagoBroker(BaseBroker):
         self.moex_client = moex_client
         self.commission_rate = Decimal(str(commission_rate))
         
-        self.token = os.getenv("SANDBOX_API_KEY") or os.getenv("ARENAGO_API_TOKEN")
+        self.token = os.getenv("SANDBOX_API_KEY")
         if not self.token:
-            raise ValueError(
-                "SANDBOX_API_KEY environment variable is required "
-                "(legacy fallback: ARENAGO_API_TOKEN)"
-            )
+            raise ValueError("SANDBOX_API_KEY environment variable is required")
         
         self._client: Optional[httpx.AsyncClient] = None
         self._order_counter = 0
@@ -367,7 +364,7 @@ class ArenagoBroker(BaseBroker):
         _q = os.getenv("ARENAGO_SUBMIT_QUANTITY_IN_LOTS", "true").strip().lower()
         self._submit_quantity_in_lots = _q not in ("0", "false", "no", "off")
         
-        logger.info(f"Arenago broker initialized for portfolio: {portfolio_name}")
+        logger.info(f"Arenago broker initialized for portfolio: {portfolio_name}. Token {self.token[:5]}...")
     
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
