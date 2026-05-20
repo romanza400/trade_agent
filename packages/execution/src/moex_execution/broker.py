@@ -105,6 +105,26 @@ class BaseBroker(ABC):
         """Get current positions (ticker -> shares)."""
         pass
 
+    async def get_positions_detail(self) -> dict[str, dict]:
+        """
+        Get current positions with extra details when broker exposes them.
+
+        Returns:
+            dict[ticker, {"shares": int, "average_price": Optional[Decimal]}].
+
+        Default implementation derives shares from ``get_positions()`` and
+        sets ``average_price=None``. Brokers that have richer ``/positions``
+        endpoints (e.g. ArenaGo returns ``average_price``) should override
+        this to surface the broker-side average so that downstream PnL math
+        matches the broker UI exactly. Callers must treat ``average_price``
+        as optional and fall back to their own entry-price registry.
+        """
+        shares_map = await self.get_positions()
+        return {
+            ticker: {"shares": int(qty), "average_price": None}
+            for ticker, qty in shares_map.items()
+        }
+
     @abstractmethod
     async def get_available_cash(self) -> Optional[Decimal]:
         """Get available cash from broker, if provided by API."""
@@ -689,7 +709,101 @@ class ArenagoBroker(BaseBroker):
         except Exception as e:
             logger.error(f"[ARENAGO] Error getting positions: {e}")
             return {}
-    
+
+    async def get_positions_detail(self) -> dict[str, dict]:
+        """
+        Get positions with ArenaGo's ``average_price`` field per position.
+
+        Per official docs (https://arenago.ru/api), ``/api/positions/<portfolio>``
+        returns a list of ``{secid, position, average_price, bot, ...}``.
+        We expose ``average_price`` to the orchestrator so that watcher PnL
+        uses the same entry basis as ArenaGo's UI (avoids the “entry drift”
+        recorded earlier when relying only on local fill-price registry).
+        ``shares`` continues to honor ``ARENAGO_POSITIONS_IN_LOTS`` so the
+        sign/qty stay consistent with ``get_positions()``.
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(f"/api/positions/{self.portfolio_name}")
+            data = response.json()
+            if isinstance(data, dict) and "error" in data:
+                logger.warning(
+                    f"[ARENAGO] Get positions detail error: {data['error']}"
+                )
+                return {}
+
+            in_lots = os.getenv(
+                "ARENAGO_POSITIONS_IN_LOTS", ""
+            ).strip().lower() in ("1", "true", "yes")
+
+            def _parse_avg(value) -> Optional[Decimal]:
+                if value is None:
+                    return None
+                try:
+                    px = Decimal(str(value))
+                except Exception:  # noqa: BLE001 — лучше None, чем уронить watcher
+                    return None
+                return px if px > 0 else None
+
+            out: dict[str, dict] = {}
+            if isinstance(data, list):
+                for pos in data:
+                    if not isinstance(pos, dict):
+                        continue
+                    ticker = pos.get("secid") or pos.get("ticker")
+                    raw_qty = (
+                        pos.get("position")
+                        if pos.get("position") is not None
+                        else pos.get("quantity")
+                    )
+                    if raw_qty is None:
+                        raw_qty = pos.get("shares")
+                    if raw_qty is None:
+                        raw_qty = pos.get("qty")
+                    if not ticker or raw_qty is None:
+                        continue
+                    try:
+                        qty = int(float(raw_qty))
+                    except (TypeError, ValueError):
+                        logger.warning(
+                            f"[ARENAGO] Could not parse position qty for {ticker}: {raw_qty}"
+                        )
+                        continue
+                    if in_lots:
+                        ls = await self.get_lot_size(ticker)
+                        if ls > 1:
+                            qty *= ls
+                    if qty == 0:
+                        continue
+                    avg_price = _parse_avg(
+                        pos.get("average_price")
+                        or pos.get("avg_price")
+                        or pos.get("avgPrice")
+                    )
+                    out[ticker] = {"shares": qty, "average_price": avg_price}
+            elif isinstance(data, dict):
+                # Fallback: {ticker: qty}-shaped responses don't carry avg_price.
+                for key, value in data.items():
+                    if key in ("error", "success", "message"):
+                        continue
+                    try:
+                        qty = int(value) if isinstance(value, (int, float)) else 0
+                    except (TypeError, ValueError):
+                        continue
+                    if in_lots:
+                        ls = await self.get_lot_size(key)
+                        if ls > 1:
+                            qty *= ls
+                    if qty != 0:
+                        out[key] = {"shares": qty, "average_price": None}
+
+            logger.debug(f"[ARENAGO] Positions detail: {out}")
+            return out
+
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[ARENAGO] Error getting positions detail: {e}")
+            return {}
+
     async def get_trades_today(self) -> list[dict]:
         """
         Get today's trades from Arenago.

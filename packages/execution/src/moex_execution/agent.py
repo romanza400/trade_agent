@@ -532,6 +532,19 @@ class ExecutionAgent:
             Dict of ticker -> shares from broker
         """
         return await self._broker.get_positions()
+
+    async def sync_positions_detail_with_broker(self) -> dict[str, dict]:
+        """
+        Sync positions with broker INCLUDING broker-side average price.
+
+        Returns:
+            Dict[ticker, {"shares": int, "average_price": Optional[Decimal]}].
+
+        ``average_price`` may be ``None`` (paper broker / API hiccup) — the
+        orchestrator must fall back to its local entry-price registry when
+        broker does not surface it.
+        """
+        return await self._broker.get_positions_detail()
     
     async def get_broker_trades_today(self) -> list[dict]:
         """

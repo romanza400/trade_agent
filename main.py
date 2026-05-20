@@ -1061,20 +1061,26 @@ class TradingBot:
         ВАЖНО: Position.entry_time тут принципиально выставляется в now_utc —
         локальный портфель используется как срез брокерского состояния, а не
         как журнал. Реальное время открытия живёт в self._position_entry_times
-        (см. __init__), которое не зависит от refresh'ей. Аналогично реальная
-        fill-цена входа берётся из self._position_entry_prices: брокерский
-        снимок qty не содержит цены входа, и если подставлять текущий LAST
-        каждый refresh, entry_price «дрейфует» к рынку и watcher считает PnL
-        от неверного базиса. Если в реестре есть запись (бот сам открывал
-        позицию) — используем её; если нет (тикер появился у брокера вне
-        нашего цикла, например после рестарта) — деградируем на LAST.
+        (см. __init__), которое не зависит от refresh'ей.
+
+        Цена входа берётся в порядке приоритета:
+          1) broker-side ``average_price`` из ``/api/positions/<portfolio>``
+             (ArenaGo) — это то же значение, что показывает UI, поэтому
+             watcher PnL сходится с экраном без расхождений после доливов;
+          2) локальный реестр ``self._position_entry_prices`` (fill из ответа
+             брокера при открытии) — fallback на paper-broker или если API
+             на этот раз не вернул avg_price;
+          3) текущий LAST — последняя страховка (например, тикер появился у
+             брокера вне нашего цикла после рестарта).
 
         Дополнительно: для тикеров, исчезнувших из снимка брокера, очищаем
         запись в обоих реестрах — позиции больше нет.
         """
         now_utc = datetime.now(tz=TZ)
-        snap = await self.executor.sync_positions_with_broker()
-        broker_tickers = {t for t, q in snap.items() if int(q) != 0}
+        detail = await self.executor.sync_positions_detail_with_broker()
+        broker_tickers = {
+            t for t, info in detail.items() if int(info.get("shares", 0)) != 0
+        }
         for stale_ticker in list(self._position_entry_times.keys()):
             if stale_ticker not in broker_tickers:
                 self._position_entry_times.pop(stale_ticker, None)
@@ -1082,14 +1088,21 @@ class TradingBot:
             if stale_ticker not in broker_tickers:
                 self._position_entry_prices.pop(stale_ticker, None)
         self.portfolio.positions = []
-        for ticker, raw_q in snap.items():
-            sh = int(raw_q)
+        for ticker, info in detail.items():
+            sh = int(info.get("shares", 0))
             if sh == 0:
                 continue
             px = await self.moex_client.get_current_price(ticker)
             if px is None:
                 continue
-            entry_px = self._position_entry_prices.get(ticker, px)
+            broker_avg = info.get("average_price")
+            if broker_avg is not None and broker_avg > 0:
+                entry_px = broker_avg
+                # Подтягиваем реестр к broker'у — будущие refresh'и без avg
+                # тоже будут видеть актуальную базу.
+                self._position_entry_prices[ticker] = broker_avg
+            else:
+                entry_px = self._position_entry_prices.get(ticker, px)
             self.portfolio.positions.append(
                 Position(
                     ticker=ticker,
