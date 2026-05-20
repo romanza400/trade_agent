@@ -301,11 +301,12 @@ class PaperBroker(BaseBroker):
 class ArenagoBroker(BaseBroker):
     """
     Arenago broker integration for MOEX test environment.
-    
+
     Requires:
-        - ARENAGO_API_TOKEN environment variable
+        - SANDBOX_API_KEY environment variable
+          (legacy fallback: ARENAGO_API_TOKEN — kept for local .env compatibility)
         - Portfolio/bot name configured
-    
+
     API Endpoints:
         - POST /api/submit_order - Submit market order
         - GET /api/trades/<portfolio> - Get today's trades
@@ -330,9 +331,12 @@ class ArenagoBroker(BaseBroker):
         self.moex_client = moex_client
         self.commission_rate = Decimal(str(commission_rate))
         
-        self.token = os.getenv("ARENAGO_API_TOKEN")
+        self.token = os.getenv("SANDBOX_API_KEY") or os.getenv("ARENAGO_API_TOKEN")
         if not self.token:
-            raise ValueError("ARENAGO_API_TOKEN environment variable is required")
+            raise ValueError(
+                "SANDBOX_API_KEY environment variable is required "
+                "(legacy fallback: ARENAGO_API_TOKEN)"
+            )
         
         self._client: Optional[httpx.AsyncClient] = None
         self._order_counter = 0

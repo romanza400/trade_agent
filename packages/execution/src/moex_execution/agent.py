@@ -60,7 +60,8 @@ class ExecutionAgent:
         # Paper trading
         agent = ExecutionAgent(moex_client, db, risk_manager, broker_type="paper")
 
-        # Arenago test trading (requires ARENAGO_API_TOKEN env var)
+        # Arenago test trading (requires SANDBOX_API_KEY env var;
+        # legacy fallback: ARENAGO_API_TOKEN)
         agent = ExecutionAgent(
             moex_client, db, risk_manager, broker_type="arenago"
         )

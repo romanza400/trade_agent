@@ -23,7 +23,8 @@
    и сверить весь чеклист из секции 8.
 
 2) Проверить .env (config/.env):
-     ARENAGO_API_TOKEN=...
+     SANDBOX_API_KEY=...         # ключ ArenaGo (на платформе прокидывается автоматически);
+                                 # legacy fallback ARENAGO_API_TOKEN тоже принимается
      POLZA_API_KEY=...           # для LLM polza.ai (deepseek-v4-pro)
 
 3) Убедиться, что модель бустинга лежит на диске:
@@ -330,7 +331,8 @@ broker:
   [ ] broker.portfolio_name совпадает с именем портфолио в Arenago
 
 СЕКРЕТЫ (config/.env):
-  [ ] ARENAGO_API_TOKEN задан и валиден
+  [ ] SANDBOX_API_KEY задан и валиден (ключ ArenaGo; на платформе подставляется
+      автоматически; legacy fallback ARENAGO_API_TOKEN тоже принимается)
   [ ] POLZA_API_KEY (или POLZA_AI_API_KEY) задан и валиден
   [ ] Опц.: ARENAGO_SUBMIT_QUANTITY_IN_LOTS / ARENAGO_POSITIONS_IN_LOTS если
       нужно переопределить дефолт
