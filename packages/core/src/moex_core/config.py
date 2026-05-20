@@ -92,27 +92,49 @@ class ScheduleSettings(BaseSettings):
     score_boost_weight: float = 0.4
     score_agreement_bonus: float = 0.2
 
-    # ---- Profit Watcher (отдельный фоновой цикл фиксации прибыли) ----
-    # Параллельная корутина (см. TradingBot._profit_watcher_loop в main.py).
+    # ---- Risk Watcher (бывший Profit Watcher: один loop для TP и SL) ----
+    # Параллельная корутина (см. TradingBot._profit_watcher_loop в main.py,
+    # имя сохранено для минимизации диффа; в логах фигурирует как RISK WATCHER).
     # Каждые profit_watcher_interval_seconds опрашивает цены ОТКРЫТЫХ позиций
-    # и при PnL ≥ profit_watcher_take_profit_pct закрывает позицию через
-    # executor.close_position (long → SELL; short → BUY-to-cover; для шорта
-    # «прибыль» = цена упала). Все остальные открытые позиции НЕ трогаются.
+    # и в ОДНОМ проходе проверяет два сценария:
+    #   * Take Profit: PnL ≥ profit_watcher_take_profit_pct
+    #   * Stop Loss:   PnL ≤ -stop_loss_pct  (если stop_loss_enabled=true)
+    # При обоих условиях одновременно (теоретический гэп) — приоритет TP.
+    # При срабатывании позиция закрывается через executor.close_position
+    # (long → SELL; short → BUY-to-cover; для шорта «прибыль» = цена упала,
+    # «убыток» = цена выросла). Все остальные открытые позиции НЕ трогаются.
     # Watcher и основной rebalance синхронизированы через self._cycle_lock —
     # они никогда не выполняются параллельно (исключаем гонки по cash/брокеру).
     # Watcher не работает: вне рыночного окна, после final_liquidation_at,
-    # и в первые profit_watcher_min_hold_minutes после открытия позиции
-    # (защита от шума сразу после _open_weighted_position).
+    # и в первые *_min_hold_minutes после открытия позиции (защита от шума
+    # сразу после _open_weighted_position).
     profit_watcher_enabled: bool = True
     profit_watcher_interval_seconds: int = 60
     profit_watcher_take_profit_pct: float = 1.57
     profit_watcher_min_hold_minutes: int = 10
-    # После фиксации прибыли: запустить мини-цикл (screener+LLM) и
-    # докупить ОДИН новый актив (не входящий в текущий портфель и не
-    # только что закрытый) на освободившийся allocatable cash. Полный
-    # flatten остальных позиций НЕ выполняется.
+    # После закрытия позиции (любой триггер — TP или SL): запустить мини-цикл
+    # (screener+LLM) и докупить ОДИН новый актив (не входящий в текущий
+    # портфель и не только что закрытый) на освободившийся allocatable cash.
+    # Полный flatten остальных позиций НЕ выполняется.
     profit_watcher_replace_after_close: bool = True
     profit_watcher_apply_to_shorts: bool = True
+
+    # Stop Loss — часть того же risk watcher'а (общий loop и интервал опроса).
+    # Параметры независимые от TP, чтобы можно было настроить более чувствительный
+    # антишум и независимое включение для шортов.
+    stop_loss_enabled: bool = False
+    stop_loss_pct: float = 2.0
+    stop_loss_min_hold_minutes: int = 5
+    stop_loss_apply_to_shorts: bool = True
+
+    # Защита свежих позиций от ближайшего основного rebalance.
+    # Если позиция открыта менее N минут назад (по реестру entry_time в
+    # TradingBot, см. self._position_entry_times) — основной цикл её НЕ
+    # закрывает, не пересчитывает и не пытается открыть тот же тикер заново.
+    # Risk watcher (TP/SL) на свежие позиции продолжает действовать как обычно.
+    # 0 = старое поведение (флэтить всё подряд).
+    # NOTE: hold считается календарно, без учёта закрытых рынков (упрощение).
+    rebalance_skip_fresh_positions_minutes: int = 0
 
 
 class DataSettings(BaseSettings):

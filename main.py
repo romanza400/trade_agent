@@ -158,12 +158,30 @@ class TradingBot:
         self._running = False
         self._shutdown_event = asyncio.Event()
         self._rebalance_cycle_index = 0
-        # Координация основного rebalance и profit-watcher'a: они НИКОГДА
+        # Координация основного rebalance и risk-watcher'a: они НИКОГДА
         # не выполняются параллельно. Кто первый вошёл — тот один владеет
         # брокером и портфелем до выхода из критической секции.
         self._cycle_lock = asyncio.Lock()
-        # Фоновая задача profit_watcher'а — создаётся в run(), отменяется в shutdown().
+        # Фоновая задача risk-watcher'а (TP+SL в одном loop) — создаётся
+        # в run(), отменяется в shutdown(). Имя поля и метода оставлено как
+        # _profit_watcher_* для минимизации диффа; семантика — общий risk watcher.
         self._profit_watcher_task: Optional[asyncio.Task] = None
+        # Счётчик итераций watcher'а — нужен только для лога формата
+        # "RISK WATCHER iter#N", чтобы было видно «дыхание» в продакшен-логах.
+        self._risk_watcher_iter: int = 0
+        # Устойчивый реестр времени открытия позиций. КРИТИЧНО: метод
+        # _refresh_local_positions_from_broker сбрасывает Position.entry_time
+        # в now каждый раз, когда вызывается (после open, после close, перед
+        # flatten). Поэтому Position.entry_time НЕ является надёжным
+        # источником истины о реальном моменте открытия. Этот dict —
+        # единственное правильное место для учёта возраста позиции,
+        # используется и risk watcher'ом (min_hold_minutes), и защитой
+        # свежих позиций в основном rebalance (rebalance_skip_fresh_positions_minutes).
+        # Обновляется ТОЛЬКО при реальном открытии (_open_weighted_position)
+        # и реальном закрытии (через _drop_entry_time). При рестарте бота
+        # реестр пуст — все позиции трактуются как «не свежие» (защита не
+        # активна), что безопасно: rebalance сможет реорганизовать портфель.
+        self._position_entry_times: dict[str, datetime] = {}
     
     async def initialize(self) -> None:
         """Initialize the bot and load state."""
@@ -410,9 +428,11 @@ class TradingBot:
     async def _run_trading_cycle(self) -> None:
         """
         Единый цикл:
-        1) Flatten позиций у брокера.
-        2) Ранжирование BUY/SELL после LLM.
-        3) Взвешенный вход в rebalance_top_n ног с лимитом шортов.
+        0) Защита свежих позиций: тикеры моложе rebalance_skip_fresh_positions_minutes
+           НЕ закрываются и НЕ участвуют в новом наборе.
+        1) Flatten позиций у брокера (кроме защищённых).
+        2) Ранжирование BUY/SELL после LLM (защищённые исключены из universe).
+        3) Взвешенный вход в effective_top_n ног с лимитом шортов.
         """
         logger.info("Trading cycle: flatten → screen → LLM → weighted allocate")
         rebalance_cycle_id = datetime.now(tz=TZ).isoformat()
@@ -422,7 +442,56 @@ class TradingBot:
             rebalance_cycle_id,
             bool(self.settings.schedule.rebalance_allow_promoted_long),
         )
-        flat_ok = await self._flatten_broker_positions_at_cycle_start()
+
+        # ---- Защита свежих позиций ----------------------------------------
+        # Берём snapshot брокера, чтобы решать только по реальным позициям.
+        # Тикер считается «свежим», если он у брокера И в реестре entry_time
+        # его возраст < skip_threshold_min. Если skip_threshold_min == 0 —
+        # старое поведение (флэтить всё).
+        protected_tickers: set[str] = set()
+        protected_long_count = 0
+        protected_short_count = 0
+        skip_threshold_min = int(
+            getattr(self.settings.schedule, "rebalance_skip_fresh_positions_minutes", 0)
+        )
+        if skip_threshold_min > 0:
+            broker_snapshot = await self.executor.sync_positions_with_broker()
+            for ticker, qty in broker_snapshot.items():
+                shares = int(qty)
+                if shares == 0:
+                    continue
+                age_min = self._get_position_age_minutes(ticker)
+                if age_min is None:
+                    # Возраст неизвестен (после рестарта бота / внешний хвост).
+                    # Безопасный по умолчанию вариант — НЕ защищать: пусть
+                    # rebalance переоткроется по актуальным сигналам.
+                    continue
+                if age_min < skip_threshold_min:
+                    protected_tickers.add(ticker)
+                    if shares > 0:
+                        protected_long_count += 1
+                    else:
+                        protected_short_count += 1
+                    logger.info(
+                        "REBALANCE skip fresh position: %s shares=%s (held=%.1f min < %d, "
+                        "entry_time=%s)",
+                        ticker, shares, age_min, skip_threshold_min,
+                        self._position_entry_times.get(ticker).isoformat()
+                        if self._position_entry_times.get(ticker) is not None
+                        else "n/a",
+                    )
+            if protected_tickers:
+                logger.info(
+                    "REBALANCE protected fresh tickers: %s (long=%s short=%s)",
+                    sorted(protected_tickers),
+                    protected_long_count,
+                    protected_short_count,
+                )
+        # ---- /Защита свежих позиций ---------------------------------------
+
+        flat_ok = await self._flatten_broker_positions_at_cycle_start(
+            skip_tickers=protected_tickers
+        )
         if not flat_ok:
             logger.warning(
                 "Flatten не довёл брокер до ноля — цикл продолжаем; хвосты учитыются в слотах и reconcile"
@@ -438,6 +507,29 @@ class TradingBot:
         # Синхронизация cash с брокером после flatten; расчёт долей — после полного анализа ниже.
         await self._get_rebalance_allocatable_cash()
 
+        # Эффективные лимиты с учётом защищённых: они уже занимают слоты,
+        # новые позиции открываются только на оставшиеся.
+        cfg_top_n = max(1, int(self.settings.schedule.rebalance_top_n))
+        cfg_max_shorts = max(0, int(self.settings.schedule.rebalance_max_shorts))
+        effective_top_n = max(0, cfg_top_n - len(protected_tickers))
+        effective_max_shorts = max(0, cfg_max_shorts - protected_short_count)
+        if protected_tickers:
+            logger.info(
+                "REBALANCE effective limits: top_n=%s (orig=%s, -%s protected), "
+                "max_shorts=%s (orig=%s, -%s protected_short)",
+                effective_top_n, cfg_top_n, len(protected_tickers),
+                effective_max_shorts, cfg_max_shorts, protected_short_count,
+            )
+        if effective_top_n == 0:
+            logger.info(
+                "REBALANCE: все %s слота(ов) заняты защищёнными свежими позициями (%s) — "
+                "новые позиции не открываем, цикл завершён",
+                cfg_top_n, sorted(protected_tickers),
+            )
+            self.portfolio.timestamp = datetime.now(tz=TZ)
+            self.db.save_portfolio_snapshot(self.portfolio)
+            return
+
         logger.info("Rebalance step 1: Screening universe...")
         candidates = await self.screener.screen()
         if not candidates:
@@ -445,6 +537,24 @@ class TradingBot:
             return
         logger.info(f"Universe: {len(candidates)} candidates")
         self.db.log_universe_screen(candidates)
+
+        # Защищённые тикеры исключаем из universe ДО boosting/LLM, чтобы не
+        # дублировать уже открытые позиции и не тратить токены LLM впустую.
+        if protected_tickers:
+            before_tickers = {c.ticker for c in candidates}
+            removed = sorted(before_tickers & protected_tickers)
+            candidates = [c for c in candidates if c.ticker not in protected_tickers]
+            logger.info(
+                "REBALANCE universe filter: убрали %s защищённых тикеров (%s), "
+                "осталось кандидатов %s/%s",
+                len(removed), removed, len(candidates), len(before_tickers),
+            )
+            if not candidates:
+                logger.warning(
+                    "REBALANCE: после фильтрации защищённых кандидатов не осталось — "
+                    "новые позиции не открываем"
+                )
+                return
 
         logger.info("Rebalance step 2: Generating boosting signals...")
         boosting_signals = await self.signal_agent.generate_boosting_signals(candidates)
@@ -520,8 +630,9 @@ class TradingBot:
         # Top BUY first (including promoted weakest shorts if no LLM longs), затем SELL до лимита.
         buy_ranked = [item for item in ranked_items if item[1] == DecisionAction.BUY.value]
         sell_ranked = [item for item in ranked_items if item[1] == DecisionAction.SELL.value]
-        target_positions = max(1, int(self.settings.schedule.rebalance_top_n))
-        max_shorts = max(0, int(self.settings.schedule.rebalance_max_shorts))
+        # Эффективные лимиты учитывают уже защищённые свежие позиции.
+        target_positions = max(1, effective_top_n)
+        max_shorts = effective_max_shorts
 
         buy_ranked, sell_ranked = self._rebalance_promote_weakest_shorts_to_buys(
             buy_ranked, sell_ranked, target_positions, max_shorts
@@ -675,9 +786,12 @@ class TradingBot:
         settle_after_parallel_sec: float = 2.5,
         flatten_max_close_legs: int = 25,
         log_prefix: str = "Rebalance step 0",
+        skip_tickers: Optional[set[str]] = None,
     ) -> bool:
         """
-        Закрыть все позиции у брокера в начале цикла.
+        Закрыть все позиции у брокера в начале цикла, кроме перечисленных
+        в `skip_tickers` (защита свежих позиций; для финальной ликвидации
+        skip передаётся пустым, чтобы продать ВСЁ).
 
         Args:
             max_flatten_rounds: верхняя граница раундов flatten (для финальной ликвидации
@@ -686,12 +800,19 @@ class TradingBot:
             flatten_max_close_legs: сколько раз close_position может повторить заявку
                 в одном раунде по одному тикеру (Arenago режет на «целые лоты» + хвост).
             log_prefix: префикс в логах (отличает обычный flatten от финальной ликвидации).
+            skip_tickers: тикеры, которые НЕ нужно закрывать (защищённые свежие).
+                Запросы цен/закрытия по ним не делаем; их позиции остаются у брокера
+                и переносятся в self.portfolio.positions после flatten.
 
         Returns:
-            True если после всех раундов на брокере нет открытых позиций.
-            False если остались позиции (логируется в цикле; взвешенный вход не блокируется).
+            True если после всех раундов на брокере нет открытых позиций
+            (кроме защищённых). False если остались незащищённые позиции.
         """
-        logger.info(f"{log_prefix}: Fetching broker positions for full flatten")
+        skip = set(skip_tickers or set())
+        logger.info(
+            f"{log_prefix}: Fetching broker positions for full flatten "
+            f"(skip_tickers={sorted(skip) if skip else 'none'})"
+        )
         now_utc = datetime.now(tz=TZ)
 
         async def _flatten_one_ticker_flat_shot(ticker: str, qty: int) -> None:
@@ -723,23 +844,54 @@ class TradingBot:
         for flatten_round in range(max_flatten_rounds):
             broker_positions = await self.executor.sync_positions_with_broker()
             non_zero_positions = {
-                ticker: int(qty) for ticker, qty in broker_positions.items() if int(qty) != 0
+                ticker: int(qty)
+                for ticker, qty in broker_positions.items()
+                if int(qty) != 0 and ticker not in skip
+            }
+            preserved = {
+                ticker: int(qty)
+                for ticker, qty in broker_positions.items()
+                if int(qty) != 0 and ticker in skip
             }
             if not non_zero_positions:
                 if flatten_round == 0:
-                    logger.info("No broker positions to flatten")
+                    if preserved:
+                        logger.info(
+                            "No broker positions to flatten (preserved fresh: %s)",
+                            preserved,
+                        )
+                    else:
+                        logger.info("No broker positions to flatten")
+                # Восстанавливаем локальный портфель из preserved (если есть).
                 self.portfolio.positions = []
+                for ticker, qty in preserved.items():
+                    px = await self.moex_client.get_current_price(ticker)
+                    if px is None:
+                        continue
+                    self.portfolio.positions.append(
+                        Position(
+                            ticker=ticker,
+                            shares=int(qty),
+                            entry_price=px,
+                            entry_time=now_utc,
+                            current_price=px,
+                            stop_loss_price=px,
+                            take_profit_price=px,
+                        )
+                    )
                 return True
 
             if flatten_round:
                 logger.info(
                     f"Flatten round {flatten_round + 1}/{max_flatten_rounds}: "
                     f"{len(non_zero_positions)} positions still open"
+                    + (f"; preserved={list(preserved.keys())}" if preserved else "")
                 )
             else:
                 logger.info(
                     f"Flattening {len(non_zero_positions)} broker positions "
                     f"(parallel, 1 market close per ticker per round)"
+                    + (f"; preserved fresh: {list(preserved.keys())}" if preserved else "")
                 )
 
             results = await asyncio.gather(
@@ -760,6 +912,13 @@ class TradingBot:
 
             # Re-sync local state with broker after flatten attempt.
             refreshed_positions = await self.executor.sync_positions_with_broker()
+            # Подтверждаем закрытие в реестре entry_time: тикеры, которые
+            # больше НЕ у брокера и не были в skip — реально закрылись.
+            still_at_broker = {t for t, q in refreshed_positions.items() if int(q) != 0}
+            for closed_ticker in list(non_zero_positions.keys()):
+                if closed_ticker not in still_at_broker:
+                    self._drop_entry_time(closed_ticker)
+
             self.portfolio.positions = []
             for ticker, qty in refreshed_positions.items():
                 shares = int(qty)
@@ -779,12 +938,17 @@ class TradingBot:
                         take_profit_price=current_price,
                     )
                 )
-            if not self.portfolio.positions:
+            # «Готово» = у брокера нет НЕ-защищённых позиций.
+            remaining_unprotected = [
+                p for p in self.portfolio.positions if p.ticker not in skip
+            ]
+            if not remaining_unprotected:
                 return True
 
         logger.warning(
             f"After flatten ({max_flatten_rounds} rounds), "
-            f"{len(self.portfolio.positions)} positions still open at broker"
+            f"{sum(1 for p in self.portfolio.positions if p.ticker not in skip)} "
+            f"non-protected positions still open at broker"
         )
         return False
 
@@ -840,6 +1004,9 @@ class TradingBot:
         max_outer_attempts = 6
         while attempts < max_outer_attempts:
             attempts += 1
+            # ВАЖНО: при финальной ликвидации НЕ передаём skip_tickers —
+            # rebalance_skip_fresh_positions_minutes сюда не применяется,
+            # бот обязан выйти в ноль независимо от возраста позиций.
             ok = await self._flatten_broker_positions_at_cycle_start(
                 max_flatten_rounds=100,
                 settle_after_parallel_sec=3.0,
@@ -869,9 +1036,21 @@ class TradingBot:
         self.request_shutdown()
 
     async def _refresh_local_positions_from_broker(self) -> None:
-        """Выровнять self.portfolio.positions по снимку брокера (для лимитов и учёта хвостов)."""
+        """Выровнять self.portfolio.positions по снимку брокера (для лимитов и учёта хвостов).
+
+        ВАЖНО: Position.entry_time тут принципиально выставляется в now_utc —
+        локальный портфель используется как срез брокерского состояния, а не
+        как журнал. Реальное время открытия живёт в self._position_entry_times
+        (см. __init__), которое не зависит от refresh'ей. Дополнительно: для
+        тикеров, исчезнувших из снимка брокера, очищаем запись в реестре —
+        позиции больше нет, защита её не касается.
+        """
         now_utc = datetime.now(tz=TZ)
         snap = await self.executor.sync_positions_with_broker()
+        broker_tickers = {t for t, q in snap.items() if int(q) != 0}
+        for stale_ticker in list(self._position_entry_times.keys()):
+            if stale_ticker not in broker_tickers:
+                self._position_entry_times.pop(stale_ticker, None)
         self.portfolio.positions = []
         for ticker, raw_q in snap.items():
             sh = int(raw_q)
@@ -891,6 +1070,43 @@ class TradingBot:
                     take_profit_price=px,
                 )
             )
+
+    def _record_entry_time(self, ticker: str, when: Optional[datetime] = None) -> None:
+        """Зафиксировать момент открытия позиции в устойчивом реестре.
+
+        Вызывать СРАЗУ после успешного executor.execute_buy/execute_short,
+        ДО _refresh_local_positions_from_broker — чтобы не зависеть от now_utc
+        в Position.entry_time.
+        """
+        ts = when or datetime.now(tz=TZ)
+        prev = self._position_entry_times.get(ticker)
+        if prev is None:
+            self._position_entry_times[ticker] = ts
+            logger.debug("entry_time registry: %s opened at %s", ticker, ts.isoformat())
+        else:
+            # Уже была запись — позиция доливается, не сбрасываем «возраст».
+            logger.debug(
+                "entry_time registry: %s already tracked since %s (skip overwrite)",
+                ticker, prev.isoformat(),
+            )
+
+    def _drop_entry_time(self, ticker: str) -> None:
+        """Удалить запись о позиции (вызывать при подтверждённом закрытии)."""
+        if self._position_entry_times.pop(ticker, None) is not None:
+            logger.debug("entry_time registry: %s closed, dropped", ticker)
+
+    def _get_position_age_minutes(self, ticker: str) -> Optional[float]:
+        """Сколько минут позиция держится по устойчивому реестру.
+
+        Возвращает None, если записи нет (например, после рестарта бота
+        или для позиций, ввезённых в брокер вне нашего цикла) — вызывающие
+        обязаны интерпретировать None как «возраст неизвестен», а не как
+        ноль.
+        """
+        ts = self._position_entry_times.get(ticker)
+        if ts is None:
+            return None
+        return (datetime.now(tz=TZ) - ts).total_seconds() / 60.0
 
     async def _reconcile_opposite_before_weighted_open(self, decision: TradeDecision) -> None:
         """Перед взвешенным входом закрыть хвост противоположного знака по тому же тикеру."""
@@ -975,6 +1191,7 @@ class TradingBot:
             trade = await self.executor.execute_short(decision, self.portfolio)
             if not trade:
                 return
+            self._record_entry_time(ticker, getattr(trade, "timestamp", None))
             logger.info(
                 f"Opened weighted short: {ticker} x{trade.shares} @ {trade.price} "
                 f"(target={target_rub})"
@@ -986,6 +1203,7 @@ class TradingBot:
         trade = await self.executor.execute_buy(decision, self.portfolio)
         if not trade:
             return
+        self._record_entry_time(ticker, getattr(trade, "timestamp", None))
         logger.info(
             f"Opened weighted long: {ticker} x{trade.shares} @ {trade.price} "
             f"(target={target_rub})"
@@ -1012,16 +1230,19 @@ class TradingBot:
 
     async def _profit_watcher_loop(self) -> None:
         """
-        Параллельный цикл watcher'а. Не вмешивается в основной rebalance:
-        вся работа с брокером — только под self._cycle_lock.
+        Параллельный цикл RISK WATCHER (TP + SL в одном loop). Не вмешивается
+        в основной rebalance: вся работа с брокером — только под self._cycle_lock.
+
+        Имя метода и task'а оставлено `_profit_watcher_*` для минимизации
+        диффа; семантически — общий risk watcher.
 
         Структура итерации:
           1) Сон profit_watcher_interval_seconds (с возможностью раннего выхода
              по self._shutdown_event).
           2) Жёсткие гарды (final_liquidation, market window, есть ли позиции).
-          3) Под lock'ом: опрос цен → выбор позиций с PnL ≥ take_profit_pct →
-             close_position по каждой → опциональный мини-replace (один новый
-             актив на освободившийся cash, без flatten остальных).
+          3) Под lock'ом: опрос цен → ОДИН проход с проверкой TP и SL
+             (приоритет TP) → close_position по каждой сработавшей →
+             опциональный мини-replace.
 
         Исключения:
           * CancelledError — корректный shutdown.
@@ -1029,7 +1250,7 @@ class TradingBot:
             (одна сбойная итерация не должна обрушить watcher).
         """
         interval = max(5, int(self.settings.schedule.profit_watcher_interval_seconds))
-        logger.info("Profit watcher loop started (interval=%ss)", interval)
+        logger.info("Risk watcher loop started (interval=%ss)", interval)
         try:
             while self._running:
                 # Сон с возможностью выйти при shutdown_event.
@@ -1044,22 +1265,36 @@ class TradingBot:
                 if not self._running:
                     break
 
+                self._risk_watcher_iter += 1
                 try:
                     # Жёсткие гарды без удержания lock'а.
                     if self._is_past_final_liquidation():
+                        logger.info(
+                            "RISK WATCHER iter#%s: past final_liquidation_at — skip",
+                            self._risk_watcher_iter,
+                        )
                         continue
                     now_local = datetime.now(tz=TZ).astimezone()
                     if not self._is_within_market_window(now_local):
+                        logger.info(
+                            "RISK WATCHER iter#%s: outside market window — skip",
+                            self._risk_watcher_iter,
+                        )
                         continue
                     if not self.portfolio or not self.portfolio.positions:
+                        logger.info(
+                            "RISK WATCHER iter#%s: позиций нет — skip",
+                            self._risk_watcher_iter,
+                        )
                         continue
 
                     # Не блокируем основной цикл бесконечно: если он сейчас в
                     # критической секции (flatten/LLM/open) — просто пропускаем
                     # эту итерацию и проверим на следующей.
                     if self._cycle_lock.locked():
-                        logger.debug(
-                            "Profit watcher skip iteration: main cycle holds the lock"
+                        logger.info(
+                            "RISK WATCHER iter#%s: main cycle holds lock — skip",
+                            self._risk_watcher_iter,
                         )
                         continue
 
@@ -1075,31 +1310,42 @@ class TradingBot:
                     raise
                 except Exception as exc:  # noqa: BLE001 — любой сбой не должен ронять watcher
                     logger.error(
-                        "Profit watcher iteration error: %s", exc, exc_info=True
+                        "RISK WATCHER iter#%s error: %s",
+                        self._risk_watcher_iter, exc, exc_info=True,
                     )
                     self.db.log_event(
                         "ERROR",
-                        f"Profit watcher iteration error: {exc}",
-                        component="profit_watcher",
+                        f"risk_watcher iteration error: {exc}",
+                        component="risk_watcher",
                     )
         except asyncio.CancelledError:
-            logger.info("Profit watcher loop cancelled")
+            logger.info("Risk watcher loop cancelled")
             raise
         finally:
-            logger.info("Profit watcher loop stopped")
+            logger.info("Risk watcher loop stopped")
 
     async def _check_and_handle_profit_takes(self) -> None:
         """
-        Одна итерация watcher'а под уже взятым self._cycle_lock.
+        Одна итерация RISK WATCHER (TP + SL) под уже взятым self._cycle_lock.
 
-        Алгоритм:
+        Алгоритм (один проход по позициям, один запрос цен):
           1) Запросить текущие цены всех открытых позиций.
           2) Для каждой посчитать PnL%:
                long:  (price/entry - 1) * 100
-               short: (entry/price - 1) * 100  (прибыль = цена упала)
-          3) Отфильтровать по profit_watcher_min_hold_minutes (антишум).
-          4) Закрыть каждую достигшую порога позицию через executor.close_position.
-          5) Если хоть что-то закрыли и replace включён — запустить мини-replace.
+               short: (entry/price - 1) * 100  (прибыль = цена упала; убыток = цена выросла)
+          3) Определить триггер по приоритету TP над SL (через if/elif):
+               * PnL ≥ tp_pct + hold ≥ tp_min_hold + (apply_shorts если шорт)  → TP
+               * SL включён + PnL ≤ -sl_pct + hold ≥ sl_min_hold + (apply_shorts) → SL
+          4) Закрыть каждую сработавшую позицию через executor.close_position
+             с reason=risk-watcher-TP(...) или risk-watcher-SL(...).
+          5) Если хоть что-то закрыли и replace включён — запустить мини-replace
+             ОДИН раз на освободившийся cash (учитывает все закрытые тикеры).
+          6) Если ничего не сработало — короткий info-лог о ближайшей цели
+             (виден в каждой итерации, чтобы было «дыхание» watcher'а в логах).
+
+        Возраст позиции берётся из self._position_entry_times (устойчивый
+        реестр), а НЕ из Position.entry_time, который перезаписывается
+        каждым _refresh_local_positions_from_broker.
         """
         tickers = [p.ticker for p in self.portfolio.positions]
         if not tickers:
@@ -1108,18 +1354,28 @@ class TradingBot:
         current_prices = await self.moex_client.get_current_prices(tickers)
         if not current_prices:
             logger.warning(
-                "PROFIT WATCHER: не удалось получить текущие цены для %s — пропуск",
+                "RISK WATCHER: не удалось получить текущие цены для %s — пропуск",
                 tickers,
             )
             return
 
-        tp_pct = float(self.settings.schedule.profit_watcher_take_profit_pct)
-        apply_shorts = bool(self.settings.schedule.profit_watcher_apply_to_shorts)
-        min_hold_min = max(0, int(self.settings.schedule.profit_watcher_min_hold_minutes))
+        sched = self.settings.schedule
+        tp_pct = float(sched.profit_watcher_take_profit_pct)
+        tp_apply_shorts = bool(sched.profit_watcher_apply_to_shorts)
+        tp_min_hold = max(0, int(sched.profit_watcher_min_hold_minutes))
+
+        sl_enabled = bool(getattr(sched, "stop_loss_enabled", False))
+        sl_pct = float(getattr(sched, "stop_loss_pct", 0.0) or 0.0)
+        sl_apply_shorts = bool(getattr(sched, "stop_loss_apply_to_shorts", True))
+        sl_min_hold = max(0, int(getattr(sched, "stop_loss_min_hold_minutes", 0)))
+
         now = datetime.now(tz=TZ)
 
-        # Кандидаты на закрытие: (position, current_price, pnl_pct, side_label).
-        candidates: list[tuple[Position, Decimal, float, str]] = []
+        # (position, current_price, pnl_pct, side_label, trigger="TP"|"SL")
+        candidates: list[tuple[Position, Decimal, float, str, str]] = []
+        # Снимок состояния всех позиций — нужен для лога "ничего не сработало".
+        snapshots: list[tuple[str, str, float, float]] = []
+
         for pos in list(self.portfolio.positions):
             px = current_prices.get(pos.ticker)
             if px is None or px <= 0:
@@ -1128,65 +1384,102 @@ class TradingBot:
                 continue
 
             is_short = pos.shares < 0
-            if is_short and not apply_shorts:
-                continue
-
-            hold_min = (now - pos.entry_time).total_seconds() / 60.0
-            if hold_min < min_hold_min:
-                continue
+            side = "SHORT" if is_short else "LONG"
 
             if is_short:
                 pnl_pct = float((pos.entry_price - px) / pos.entry_price * Decimal("100"))
-                side = "SHORT"
             else:
                 pnl_pct = float((px - pos.entry_price) / pos.entry_price * Decimal("100"))
-                side = "LONG"
 
-            # Обновим cached current_price для дальнейшего использования (логи и т.п.)
             pos.current_price = px
 
+            # Возраст из устойчивого реестра. None → возраст неизвестен,
+            # трактуем как «давно открыта» (math.inf), чтобы антишум не блокировал
+            # SL/TP для позиций, переживших рестарт.
+            age_min = self._get_position_age_minutes(pos.ticker)
+            hold_min = age_min if age_min is not None else float("inf")
+            snapshots.append((pos.ticker, side, pnl_pct, hold_min))
+
+            trigger: Optional[str] = None
+            # Приоритет TP: проверяем первым через if/elif.
             if pnl_pct >= tp_pct:
-                candidates.append((pos, px, pnl_pct, side))
+                if is_short and not tp_apply_shorts:
+                    pass
+                elif hold_min < tp_min_hold:
+                    pass
+                else:
+                    trigger = "TP"
+            elif sl_enabled and sl_pct > 0 and pnl_pct <= -sl_pct:
+                if is_short and not sl_apply_shorts:
+                    pass
+                elif hold_min < sl_min_hold:
+                    pass
+                else:
+                    trigger = "SL"
+
+            if trigger:
+                candidates.append((pos, px, pnl_pct, side, trigger))
 
         if not candidates:
+            # Краткая info-строка каждую итерацию: «итерация прошла,
+            # стопов нет, тейков нет, до ближайшего триггера X%».
+            self._log_risk_watcher_idle(
+                snapshots=snapshots,
+                tp_pct=tp_pct,
+                sl_pct=sl_pct,
+                sl_enabled=sl_enabled,
+            )
             return
 
         logger.info(LOG_SEPARATOR)
         logger.info(
-            "PROFIT WATCHER trigger: threshold=%.2f%%, к закрытию %s позиц.: %s",
+            "RISK WATCHER trigger: TP=%.2f%% SL=%s%%, к закрытию %s позиц.:",
             tp_pct,
+            f"-{sl_pct:.2f}" if sl_enabled and sl_pct > 0 else "off",
             len(candidates),
-            ", ".join(
-                f"{p.ticker}({side} entry={p.entry_price} px={px} pnl=+{pnl:.2f}%)"
-                for p, px, pnl, side in candidates
-            ),
         )
+        for p, px, pnl, side, reason in candidates:
+            logger.info(
+                "  %s(%s entry=%s px=%s pnl=%+.2f%% reason=%s)",
+                p.ticker, side, p.entry_price, px, pnl, reason,
+            )
         logger.info(LOG_SEPARATOR)
 
         closed_tickers: list[str] = []
-        for pos, px, pnl_pct, side in candidates:
+        for pos, px, pnl_pct, side, trigger in candidates:
+            if trigger == "TP":
+                close_reason = f"risk-watcher-TP(+{pnl_pct:.2f}%)"
+            else:
+                close_reason = f"risk-watcher-SL({pnl_pct:+.2f}%)"
             try:
                 trade = await self.executor.close_position(
                     pos,
                     self.portfolio,
-                    reason=f"profit-watcher-take(+{pnl_pct:.2f}%)",
+                    reason=close_reason,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.error(
-                    "PROFIT WATCHER: исключение при close_position %s: %s",
-                    pos.ticker, exc, exc_info=True,
+                    "RISK WATCHER: исключение при close_position %s [%s]: %s",
+                    pos.ticker, trigger, exc, exc_info=True,
                 )
                 continue
             if trade is None:
                 logger.warning(
-                    "PROFIT WATCHER: close_position вернул None для %s (+%.2f%%) — "
+                    "RISK WATCHER: close_position вернул None для %s [%s, pnl=%+.2f%%] — "
                     "пропускаем (replace для этого тикера тоже не делаем)",
-                    pos.ticker, pnl_pct,
+                    pos.ticker, trigger, pnl_pct,
                 )
                 continue
+            self._drop_entry_time(pos.ticker)
             logger.info(
-                "PROFIT WATCHER closed %s %s pnl=+%.2f%% @ ~%s",
-                pos.ticker, side, pnl_pct, px,
+                "RISK WATCHER closed %s %s pnl=%+.2f%% reason=%s @ ~%s",
+                pos.ticker, side, pnl_pct, trigger, px,
+            )
+            self.db.log_event(
+                "INFO",
+                f"risk_watcher_close ticker={pos.ticker} side={side} "
+                f"pnl_pct={pnl_pct:+.2f} reason={trigger} px={px}",
+                component="risk_watcher",
             )
             closed_tickers.append(pos.ticker)
 
@@ -1201,14 +1494,14 @@ class TradingBot:
         replace_enabled = bool(self.settings.schedule.profit_watcher_replace_after_close)
         if not replace_enabled:
             logger.info(
-                "PROFIT WATCHER: replace_after_close=false — освобождённый cash "
+                "RISK WATCHER: replace_after_close=false — освобождённый cash "
                 "оставляем до следующего основного цикла"
             )
             return
 
         if self._is_past_final_liquidation():
             logger.info(
-                "PROFIT WATCHER: дедлайн final_liquidation_at — replace отменён, "
+                "RISK WATCHER: дедлайн final_liquidation_at — replace отменён, "
                 "новые позиции не открываем"
             )
             return
@@ -1216,6 +1509,59 @@ class TradingBot:
         await self._run_replacement_for_freed_cash(
             exclude_tickers=set(closed_tickers)
         )
+
+    def _log_risk_watcher_idle(
+        self,
+        *,
+        snapshots: list[tuple[str, str, float, float]],
+        tp_pct: float,
+        sl_pct: float,
+        sl_enabled: bool,
+    ) -> None:
+        """Краткий info-лог: «итерация прошла, стопов/тейков нет, до ближайшего TP/SL X%».
+
+        snapshots: список (ticker, side, pnl_pct, hold_min).
+        Логируем ОДНУ строку — компактно, читаемо в продакшен-логах.
+        """
+        if not snapshots:
+            logger.info(
+                "RISK WATCHER iter#%s: позиций нет",
+                self._risk_watcher_iter,
+            )
+            return
+
+        # Считаем «расстояние» до триггера для каждой позиции.
+        # TP triggers when pnl >= tp_pct → distance = tp_pct - pnl (>0 = ещё далеко).
+        # SL triggers when pnl <= -sl_pct → distance = pnl - (-sl_pct) = pnl + sl_pct (>0 = ещё далеко).
+        nearest_tp: Optional[tuple[str, float, float]] = None  # (ticker, distance, pnl)
+        nearest_sl: Optional[tuple[str, float, float]] = None
+        for ticker, _side, pnl, _hold in snapshots:
+            tp_dist = tp_pct - pnl
+            if nearest_tp is None or tp_dist < nearest_tp[1]:
+                nearest_tp = (ticker, tp_dist, pnl)
+            if sl_enabled and sl_pct > 0:
+                sl_dist = pnl + sl_pct  # distance to PnL = -sl_pct
+                if nearest_sl is None or sl_dist < nearest_sl[1]:
+                    nearest_sl = (ticker, sl_dist, pnl)
+
+        parts = [
+            f"RISK WATCHER iter#{self._risk_watcher_iter}",
+            f"pos={len(snapshots)}",
+            "trigger=none",
+        ]
+        if nearest_tp is not None:
+            t, dist, pnl = nearest_tp
+            parts.append(
+                f"nearest_TP={t}(pnl={pnl:+.2f}% need_+{dist:.2f}%)"
+            )
+        if nearest_sl is not None:
+            t, dist, pnl = nearest_sl
+            parts.append(
+                f"nearest_SL={t}(pnl={pnl:+.2f}% need_-{dist:.2f}%)"
+            )
+        elif sl_enabled:
+            parts.append("nearest_SL=n/a")
+        logger.info(" ".join(parts))
 
     async def _run_replacement_for_freed_cash(
         self, *, exclude_tickers: set[str]
@@ -1428,26 +1774,39 @@ class TradingBot:
             )
         )
 
-        # Параллельная фоновая задача — profit watcher. Координируется с
-        # основным циклом через self._cycle_lock, поэтому может запускаться
-        # независимо: critical-section всегда у одного владельца за раз.
-        if bool(getattr(self.settings.schedule, "profit_watcher_enabled", False)):
+        # Параллельная фоновая задача — RISK WATCHER (TP + SL в одном loop).
+        # Координируется с основным циклом через self._cycle_lock, поэтому
+        # может запускаться независимо: critical-section всегда у одного
+        # владельца за раз.
+        sched = self.settings.schedule
+        if bool(getattr(sched, "profit_watcher_enabled", False)):
             self._profit_watcher_task = asyncio.create_task(
-                self._profit_watcher_loop(), name="profit_watcher_loop"
+                self._profit_watcher_loop(), name="risk_watcher_loop"
+            )
+            sl_enabled = bool(getattr(sched, "stop_loss_enabled", False))
+            sl_pct = float(getattr(sched, "stop_loss_pct", 0.0) or 0.0)
+            sl_min_hold = int(getattr(sched, "stop_loss_min_hold_minutes", 0))
+            sl_apply_shorts = bool(getattr(sched, "stop_loss_apply_to_shorts", True))
+            sl_block = (
+                f"SL: enabled pct=-{sl_pct:.2f}% min_hold={sl_min_hold}min "
+                f"apply_to_shorts={sl_apply_shorts}"
+                if sl_enabled and sl_pct > 0
+                else "SL: disabled"
             )
             logger.info(
-                "Profit watcher запущен параллельно основному циклу: "
-                "interval=%ss take_profit=%.2f%% min_hold=%smin "
-                "replace_after_close=%s apply_to_shorts=%s",
-                int(self.settings.schedule.profit_watcher_interval_seconds),
-                float(self.settings.schedule.profit_watcher_take_profit_pct),
-                int(self.settings.schedule.profit_watcher_min_hold_minutes),
-                bool(self.settings.schedule.profit_watcher_replace_after_close),
-                bool(self.settings.schedule.profit_watcher_apply_to_shorts),
+                "Risk watcher запущен параллельно основному циклу: "
+                "interval=%ss | TP: pct=+%.2f%% min_hold=%smin apply_to_shorts=%s "
+                "replace_after_close=%s | %s",
+                int(sched.profit_watcher_interval_seconds),
+                float(sched.profit_watcher_take_profit_pct),
+                int(sched.profit_watcher_min_hold_minutes),
+                bool(sched.profit_watcher_apply_to_shorts),
+                bool(sched.profit_watcher_replace_after_close),
+                sl_block,
             )
         else:
             logger.info(
-                "Profit watcher выключен (schedule.profit_watcher_enabled=false)"
+                "Risk watcher выключен (schedule.profit_watcher_enabled=false)"
             )
 
         while self._running:
@@ -1552,17 +1911,17 @@ class TradingBot:
         self._running = False
         self.monitor.stop()
 
-        # Останавливаем profit-watcher (если был запущен). Cancel + await на
+        # Останавливаем risk-watcher (если был запущен). Cancel + await на
         # завершение, чтобы не оставить «висящий» Task в event loop.
         if self._profit_watcher_task is not None and not self._profit_watcher_task.done():
-            logger.info("Cancelling profit watcher task...")
+            logger.info("Cancelling risk watcher task...")
             self._profit_watcher_task.cancel()
             try:
                 await self._profit_watcher_task
             except asyncio.CancelledError:
                 pass
             except Exception as e:
-                logger.warning("Profit watcher task ended with error: %s", e)
+                logger.warning("Risk watcher task ended with error: %s", e)
             self._profit_watcher_task = None
 
         # Save final portfolio state
