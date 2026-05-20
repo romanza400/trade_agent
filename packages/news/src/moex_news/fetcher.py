@@ -22,16 +22,6 @@ import requests
 logger = logging.getLogger(__name__)
 TZ = ZoneInfo(os.environ.get("TZ", "UTC"))
 
-def _log_parsed_news(item: NewsItem) -> None:  #NEWS CHECK
-    logger.info(  #NEWS CHECK
-        "[NEWS CHECK] parsed source=%s published_at=%s title=%s url=%s",  #NEWS CHECK
-        item.source,  #NEWS CHECK
-        item.published_at,  #NEWS CHECK
-        item.title,  #NEWS CHECK
-        item.url or "-",  #NEWS CHECK
-    )  #NEWS CHECK
-    logger.info("[NEWS CHECK] body_full=%s", item.body or "-")  #NEWS CHECK
-
 
 @dataclass
 class NewsItem:
@@ -111,7 +101,6 @@ def _parse_rss_items(xml_text: str, source: str, days_back: int) -> list[NewsIte
                 url=url,
             )
         )
-        _log_parsed_news(out[-1])  #NEWS CHECK
     return out
 
 
@@ -209,7 +198,6 @@ def fetch_ticker_news(
                     url=story_url,
                 )
             )
-            _log_parsed_news(collected[-1])  #NEWS CHECK
         logger.debug(
             f"Fetched {len(collected)} items from TradingView for {ticker} "
             f"(window={tv_window_days}d)"

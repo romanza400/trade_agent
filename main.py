@@ -455,13 +455,13 @@ class TradingBot:
             for ticker, signal in sorted(boosting_signals.items())
         }
         logger.info(
-            f"[NEWS CHECK] BOOSTING PROBAS: {json.dumps(boosting_probas_log, ensure_ascii=False)}"
+            f"Boosting probas: {json.dumps(boosting_probas_log, ensure_ascii=False)}"
         )
 
         imoex_context = await self.moex_client.get_imoex_market_context()
         if imoex_context:
             logger.info(
-                f"[NEWS CHECK] IMOEX CONTEXT: {json.dumps(imoex_context, ensure_ascii=False)}"
+                f"IMOEX context: {json.dumps(imoex_context, ensure_ascii=False)}"
             )
         decisions = self.judge.batch_decide_with_llm_two_pass(
             candidates=candidates,

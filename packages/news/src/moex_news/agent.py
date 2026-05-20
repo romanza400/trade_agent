@@ -147,6 +147,81 @@ def _extract_json_object_from_text(text: str) -> dict[str, Any]:
     raise RuntimeError(f"LLM returned non-JSON:\n{raw[:500]}")
 
 
+def _recover_partial_reviewed_array(text: str) -> list[dict[str, Any]]:
+    """
+    Best-effort partial recovery for a truncated Pass-2 ``{"reviewed": [ ... ]}``
+    response.
+
+    When the LLM hits ``max_tokens`` mid-array, the closing ``]`` and ``}`` are
+    missing and standard JSON parsing fails. This helper walks the raw text,
+    extracts every fully-closed ``{...}`` object inside the ``reviewed`` array,
+    and returns whichever entries are intact. Unfinished trailing object is
+    discarded.
+
+    Returns ``[]`` if nothing salvageable is found.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+
+    array_start = raw.find('"reviewed"')
+    if array_start == -1:
+        return []
+    bracket = raw.find("[", array_start)
+    if bracket == -1:
+        return []
+
+    out: list[dict[str, Any]] = []
+    i = bracket + 1
+    n = len(raw)
+    while i < n:
+        # Skip whitespace and commas between entries.
+        while i < n and raw[i] in " \t\r\n,":
+            i += 1
+        if i >= n or raw[i] != "{":
+            break
+
+        depth = 0
+        in_str = False
+        escaped = False
+        obj_start = i
+        end = -1
+        while i < n:
+            ch = raw[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+            i += 1
+
+        if end == -1:
+            break  # truncated — discard the partial trailing object
+
+        chunk = raw[obj_start:end]
+        try:
+            parsed = json.loads(chunk)
+            if isinstance(parsed, dict):
+                out.append(parsed)
+        except json.JSONDecodeError:
+            pass
+        i = end
+
+    return out
+
+
 def _coerce_decision_payload_from_text(text: str) -> dict[str, Any]:
     """
     Build a decision payload from partially valid JSON/free-form LLM text.
@@ -423,8 +498,9 @@ REVIEW_SYSTEM_PROMPT = """
 
 - action: строго "long" | "short" | "skip".
 - confidence: целое 0..10.
-- delta_reason: 1 короткая фраза на русском с объяснением что и почему изменилось
-  (или "без изменений", если решение оставлено как есть).
+- delta_reason: ОДНА короткая фраза на русском, не длиннее 80 символов
+  (например: "топ-2 по ML, MACD-кроссовер" или "без изменений").
+  Никаких длинных объяснений — это поле только для краткого тега.
 """.strip()
 
 
@@ -523,12 +599,7 @@ class NewsAgent:
         _validate_input(inp)
 
         api_key = self._get_api_key()
-        prompt_payload = _decision_prompt_payload(inp)  #NEWS CHECK
-        logger.info(  #NEWS CHECK
-            "[NEWS CHECK] llm_input_payload ticker=%s\n%s",  #NEWS CHECK
-            inp.ticker,  #NEWS CHECK
-            json.dumps(prompt_payload, ensure_ascii=False, indent=2),  #NEWS CHECK
-        )  #NEWS CHECK
+        prompt_payload = _decision_prompt_payload(inp)
 
         req_body = {
             "model": self.model,
@@ -538,7 +609,7 @@ class NewsAgent:
                     "role": "user",
                     "content": (
                         "Входные данные:\n"
-                        f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n\n"  #NEWS CHECK
+                        f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n\n"
                         "Верни строго JSON в таком виде:\n"
                         "{\n"
                         '  "action": "long|short|skip",\n'
@@ -551,7 +622,7 @@ class NewsAgent:
                 },
             ],
             "temperature": 0.3,
-            "max_tokens": 1500,
+            "max_tokens": 2500,
             "response_format": {"type": "json_object"},
         }
 
@@ -579,16 +650,23 @@ class NewsAgent:
             parsed = _coerce_decision_payload_from_text(content)
         decision = _validate_decision(parsed)
 
+        usage = raw.get("usage", {}) or {}
         meta = {
             "model": self.model,
-            "usage": raw.get("usage", {}),
+            "usage": usage,
             "news_count": len(news),
             "generated_at_utc": datetime.now(tz=TZ).isoformat(),
         }
 
         logger.info(
-            f"LLM decision for {ticker}: action={decision.action}, "
-            f"confidence={decision.confidence}/10"
+            "LLM decision for %s: action=%s, confidence=%s/10 "
+            "(tokens prompt=%s completion=%s total=%s)",
+            ticker,
+            decision.action,
+            decision.confidence,
+            usage.get("prompt_tokens", "?"),
+            usage.get("completion_tokens", "?"),
+            usage.get("total_tokens", "?"),
         )
 
         return decision, meta
@@ -672,12 +750,6 @@ class NewsAgent:
             "candidates": candidates_payload,
         }
 
-        logger.info(
-            "[NEWS CHECK] pass2_review_payload n=%s\n%s",
-            len(candidates_payload),
-            json.dumps(review_payload, ensure_ascii=False, indent=2),
-        )
-
         api_key = self._get_api_key()
         req_body = {
             "model": self.model,
@@ -693,7 +765,7 @@ class NewsAgent:
                 },
             ],
             "temperature": 0.2,
-            "max_tokens": 2000,
+            "max_tokens": 4500,
             "response_format": {"type": "json_object"},
         }
 
@@ -711,14 +783,30 @@ class NewsAgent:
         response.raise_for_status()
         raw = response.json()
 
+        usage = raw.get("usage", {}) or {}
+        logger.info(
+            "Pass-2 LLM usage: prompt=%s completion=%s total=%s",
+            usage.get("prompt_tokens", "?"),
+            usage.get("completion_tokens", "?"),
+            usage.get("total_tokens", "?"),
+        )
+
         content = raw["choices"][0]["message"]["content"]
         try:
             parsed = _extract_json_object_from_text(content)
+            reviewed_list = parsed.get("reviewed", [])
         except RuntimeError as parse_err:
-            logger.warning("Pass-2 JSON parse failed: %s", parse_err)
-            return {}
+            logger.warning(
+                "Pass-2 JSON parse failed: %s — trying partial recovery", parse_err
+            )
+            reviewed_list = _recover_partial_reviewed_array(content)
+            if not reviewed_list:
+                return {}
+            logger.info(
+                "Pass-2 partial recovery salvaged %s entries from broken JSON",
+                len(reviewed_list),
+            )
 
-        reviewed_list = parsed.get("reviewed", [])
         if not isinstance(reviewed_list, list):
             logger.warning("Pass-2 returned non-list 'reviewed' field, ignoring")
             return {}
