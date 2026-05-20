@@ -60,7 +60,7 @@ schedule:
   cycle_interval_minutes: 60
   # Интервал между полными циклами (каждый цикл: закрыть всё у брокера → скринер → LLM → взвешенный вход).
   rebalance_day_pattern: [1, 1]  # Прод: через 2 дня, потом 3, по кругу (пока rebalance_test_interval_minutes = 0)
-  rebalance_test_interval_minutes: 120  # >0 — тест: пауза в минутах вместо day_pattern (на прод поставить 0)
+  rebalance_test_interval_minutes: 20  # >0 — тест: пауза в минутах вместо day_pattern (на прод поставить 0) #ВАЖНО
   rebalance_top_n: 3
   rebalance_max_shorts: 2
   rebalance_cash_buffer_rub: 100
@@ -97,15 +97,15 @@ schedule:
   # Не работает: вне рыночного окна, после final_liquidation_at и в первые
   # *_min_hold_minutes после открытия позиции (антишум).
   profit_watcher_enabled: true
-  profit_watcher_interval_seconds: 180      # как часто опрашивать цены (общий для TP и SL)
-  profit_watcher_take_profit_pct: 0.75      # порог фиксации прибыли, %
+  profit_watcher_interval_seconds: 120      # как часто опрашивать цены (общий для TP и SL)
+  profit_watcher_take_profit_pct: 0.12      # порог фиксации прибыли, % #ВАЖНО
   profit_watcher_min_hold_minutes: 10       # антишум TP: не дёргать только что открытые позиции
   profit_watcher_replace_after_close: true  # докупать ли замену через мини-цикл (для обоих триггеров)
   profit_watcher_apply_to_shorts: true      # TP действует и на шорты (PnL симметрично)
 
   # Stop Loss — часть того же risk watcher'а.
   stop_loss_enabled: true                   # включить SL-ветку в risk watcher'е
-  stop_loss_pct: 2.0                        # положительное число; триггер при PnL ≤ -2.0%
+  stop_loss_pct: 0.1                        # положительное число; триггер при PnL ≤ -2.0% #ВАЖНО
   stop_loss_min_hold_minutes: 5             # антишум SL (обычно меньше, чем у TP)
   stop_loss_apply_to_shorts: true           # SL действует и на шорты (убыток = цена выросла)
 
@@ -114,7 +114,7 @@ schedule:
   # основной цикл её НЕ закрывает и не пытается переоткрыть тот же тикер.
   # Risk watcher (TP/SL) на свежие позиции продолжает действовать как обычно.
   # 0 = старое поведение (флэтить всё подряд).
-  rebalance_skip_fresh_positions_minutes: 1440   # 24 часа
+  rebalance_skip_fresh_positions_minutes: 0   # 24 часа
 
 # Data settings
 data:
