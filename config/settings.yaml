@@ -93,7 +93,7 @@ schedule:
   # profit_watcher_min_hold_minutes после открытия позиции (антишум).
   profit_watcher_enabled: true
   profit_watcher_interval_seconds: 180      # как часто опрашивать цены
-  profit_watcher_take_profit_pct: 1.34      # порог фиксации прибыли, %
+  profit_watcher_take_profit_pct: 0.75      # порог фиксации прибыли, %
   profit_watcher_min_hold_minutes: 10       # антишум: не дёргать только что открытые позиции
   profit_watcher_replace_after_close: true  # докупать ли замену через мини-цикл
   profit_watcher_apply_to_shorts: true      # действовать и на шорты (PnL симметрично)
