@@ -182,6 +182,19 @@ class TradingBot:
         # реестр пуст — все позиции трактуются как «не свежие» (защита не
         # активна), что безопасно: rebalance сможет реорганизовать портфель.
         self._position_entry_times: dict[str, datetime] = {}
+        # Аналогичный устойчивый реестр РЕАЛЬНОЙ цены входа (fill price из
+        # ответа брокера). Нужен потому, что брокерский снимок позиций
+        # возвращает только qty без цены входа, а _refresh_local_positions_
+        # from_broker раньше затирал entry_price текущим LAST с биржи. Это
+        # приводило к тому, что risk watcher считал PnL не от реальной
+        # фил-цены, а от LAST в момент refresh'а (и в логах висел pnl≈0.00%
+        # сразу после открытия, хотя UI показывал реальный +/- спред).
+        # Реестр заполняется в _open_weighted_position сразу после успешной
+        # сделки (trade.price) и чистится в _drop_entry_time при закрытии.
+        # При рестарте бота реестр пуст — для уцелевших на брокере позиций
+        # entry_price деградирует на текущий LAST (как было раньше), но
+        # хотя бы перестаёт «дрейфовать» от refresh к refresh.
+        self._position_entry_prices: dict[str, Decimal] = {}
     
     async def initialize(self) -> None:
         """Initialize the bot and load state."""
@@ -863,20 +876,24 @@ class TradingBot:
                     else:
                         logger.info("No broker positions to flatten")
                 # Восстанавливаем локальный портфель из preserved (если есть).
+                # entry_price берём из реестра (это «свои» свежие позиции бота —
+                # реальная fill-цена должна быть зафиксирована при открытии);
+                # если по какой-то причине записи нет — деградируем на LAST.
                 self.portfolio.positions = []
                 for ticker, qty in preserved.items():
                     px = await self.moex_client.get_current_price(ticker)
                     if px is None:
                         continue
+                    entry_px = self._position_entry_prices.get(ticker, px)
                     self.portfolio.positions.append(
                         Position(
                             ticker=ticker,
                             shares=int(qty),
-                            entry_price=px,
+                            entry_price=entry_px,
                             entry_time=now_utc,
                             current_price=px,
-                            stop_loss_price=px,
-                            take_profit_price=px,
+                            stop_loss_price=entry_px,
+                            take_profit_price=entry_px,
                         )
                     )
                 return True
@@ -927,15 +944,18 @@ class TradingBot:
                 current_price = await self.moex_client.get_current_price(ticker)
                 if current_price is None:
                     continue
+                # Хвосты после flatten либо защищённые «свежие» — entry_price
+                # берём из реестра, чтобы не сбивать базис PnL текущим LAST.
+                entry_px = self._position_entry_prices.get(ticker, current_price)
                 self.portfolio.positions.append(
                     Position(
                         ticker=ticker,
                         shares=shares,
-                        entry_price=current_price,
+                        entry_price=entry_px,
                         entry_time=now_utc,
                         current_price=current_price,
-                        stop_loss_price=current_price,
-                        take_profit_price=current_price,
+                        stop_loss_price=entry_px,
+                        take_profit_price=entry_px,
                     )
                 )
             # «Готово» = у брокера нет НЕ-защищённых позиций.
@@ -1041,9 +1061,16 @@ class TradingBot:
         ВАЖНО: Position.entry_time тут принципиально выставляется в now_utc —
         локальный портфель используется как срез брокерского состояния, а не
         как журнал. Реальное время открытия живёт в self._position_entry_times
-        (см. __init__), которое не зависит от refresh'ей. Дополнительно: для
-        тикеров, исчезнувших из снимка брокера, очищаем запись в реестре —
-        позиции больше нет, защита её не касается.
+        (см. __init__), которое не зависит от refresh'ей. Аналогично реальная
+        fill-цена входа берётся из self._position_entry_prices: брокерский
+        снимок qty не содержит цены входа, и если подставлять текущий LAST
+        каждый refresh, entry_price «дрейфует» к рынку и watcher считает PnL
+        от неверного базиса. Если в реестре есть запись (бот сам открывал
+        позицию) — используем её; если нет (тикер появился у брокера вне
+        нашего цикла, например после рестарта) — деградируем на LAST.
+
+        Дополнительно: для тикеров, исчезнувших из снимка брокера, очищаем
+        запись в обоих реестрах — позиции больше нет.
         """
         now_utc = datetime.now(tz=TZ)
         snap = await self.executor.sync_positions_with_broker()
@@ -1051,6 +1078,9 @@ class TradingBot:
         for stale_ticker in list(self._position_entry_times.keys()):
             if stale_ticker not in broker_tickers:
                 self._position_entry_times.pop(stale_ticker, None)
+        for stale_ticker in list(self._position_entry_prices.keys()):
+            if stale_ticker not in broker_tickers:
+                self._position_entry_prices.pop(stale_ticker, None)
         self.portfolio.positions = []
         for ticker, raw_q in snap.items():
             sh = int(raw_q)
@@ -1059,15 +1089,16 @@ class TradingBot:
             px = await self.moex_client.get_current_price(ticker)
             if px is None:
                 continue
+            entry_px = self._position_entry_prices.get(ticker, px)
             self.portfolio.positions.append(
                 Position(
                     ticker=ticker,
                     shares=sh,
-                    entry_price=px,
+                    entry_price=entry_px,
                     entry_time=now_utc,
                     current_price=px,
-                    stop_loss_price=px,
-                    take_profit_price=px,
+                    stop_loss_price=entry_px,
+                    take_profit_price=entry_px,
                 )
             )
 
@@ -1090,10 +1121,38 @@ class TradingBot:
                 ticker, prev.isoformat(),
             )
 
+    def _record_entry_price(self, ticker: str, price: Optional[Decimal]) -> None:
+        """Зафиксировать реальную fill-цену открытия в устойчивом реестре.
+
+        Вызывать СРАЗУ после успешного executor.execute_buy/execute_short
+        с trade.price из ответа брокера. Первое значение «побеждает»: при
+        доливе позиции (повторный open того же тикера в ту же сторону)
+        базис не сбрасываем, чтобы PnL считался от исходного входа. Если
+        нужно учитывать средневзвешенную цену по нескольким легам — это
+        отдельная задача, требующая трекинга количества акций.
+        """
+        if price is None or price <= 0:
+            return
+        prev = self._position_entry_prices.get(ticker)
+        if prev is None:
+            self._position_entry_prices[ticker] = price
+            logger.debug("entry_price registry: %s opened @ %s", ticker, price)
+        else:
+            logger.debug(
+                "entry_price registry: %s already tracked @ %s (skip overwrite, new fill %s)",
+                ticker, prev, price,
+            )
+
     def _drop_entry_time(self, ticker: str) -> None:
-        """Удалить запись о позиции (вызывать при подтверждённом закрытии)."""
+        """Удалить запись о позиции (вызывать при подтверждённом закрытии).
+
+        Чистит сразу оба реестра — entry_time и entry_price — чтобы
+        следующее открытие того же тикера зафиксировало свежий базис.
+        """
         if self._position_entry_times.pop(ticker, None) is not None:
             logger.debug("entry_time registry: %s closed, dropped", ticker)
+        if self._position_entry_prices.pop(ticker, None) is not None:
+            logger.debug("entry_price registry: %s closed, dropped", ticker)
 
     def _get_position_age_minutes(self, ticker: str) -> Optional[float]:
         """Сколько минут позиция держится по устойчивому реестру.
@@ -1192,6 +1251,7 @@ class TradingBot:
             if not trade:
                 return
             self._record_entry_time(ticker, getattr(trade, "timestamp", None))
+            self._record_entry_price(ticker, getattr(trade, "price", None))
             logger.info(
                 f"Opened weighted short: {ticker} x{trade.shares} @ {trade.price} "
                 f"(target={target_rub})"
@@ -1204,6 +1264,7 @@ class TradingBot:
         if not trade:
             return
         self._record_entry_time(ticker, getattr(trade, "timestamp", None))
+        self._record_entry_price(ticker, getattr(trade, "price", None))
         logger.info(
             f"Opened weighted long: {ticker} x{trade.shares} @ {trade.price} "
             f"(target={target_rub})"
