@@ -79,6 +79,25 @@ schedule:
   score_boost_weight: 0.4
   score_agreement_bonus: 0.2
 
+  # ---- Profit Watcher (фоновой цикл фиксации прибыли) ----
+  # Параллельный watcher: каждые profit_watcher_interval_seconds проверяет
+  # PnL открытых позиций и при PnL ≥ profit_watcher_take_profit_pct закрывает
+  # ТОЛЬКО эту позицию (остальные не трогаем). Для шорта «прибыль» = цена упала
+  # на ту же %. После фиксации, если profit_watcher_replace_after_close=true,
+  # запускается мини-цикл (screener+LLM) и докупается ОДИН новый актив
+  # (не входящий в портфель и не только что проданный) на освободившийся cash.
+  # Полный flatten остальных позиций НЕ выполняется.
+  # Watcher и основной rebalance координируются через общий asyncio.Lock —
+  # никогда не работают параллельно.
+  # Не работает: вне рыночного окна, после final_liquidation_at и в первые
+  # profit_watcher_min_hold_minutes после открытия позиции (антишум).
+  profit_watcher_enabled: true
+  profit_watcher_interval_seconds: 180      # как часто опрашивать цены
+  profit_watcher_take_profit_pct: 1.34      # порог фиксации прибыли, %
+  profit_watcher_min_hold_minutes: 10       # антишум: не дёргать только что открытые позиции
+  profit_watcher_replace_after_close: true  # докупать ли замену через мини-цикл
+  profit_watcher_apply_to_shorts: true      # действовать и на шорты (PnL симметрично)
+
 # Data settings
 data:
   moex_base_url: "https://iss.moex.com/iss"

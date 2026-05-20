@@ -158,6 +158,12 @@ class TradingBot:
         self._running = False
         self._shutdown_event = asyncio.Event()
         self._rebalance_cycle_index = 0
+        # Координация основного rebalance и profit-watcher'a: они НИКОГДА
+        # не выполняются параллельно. Кто первый вошёл — тот один владеет
+        # брокером и портфелем до выхода из критической секции.
+        self._cycle_lock = asyncio.Lock()
+        # Фоновая задача profit_watcher'а — создаётся в run(), отменяется в shutdown().
+        self._profit_watcher_task: Optional[asyncio.Task] = None
     
     async def initialize(self) -> None:
         """Initialize the bot and load state."""
@@ -1000,6 +1006,342 @@ class TradingBot:
         lots = shares_raw // lot_size
         return lots * lot_size
 
+    # ------------------------------------------------------------------
+    # Profit Watcher — параллельный цикл фиксации прибыли (+ мини-replace)
+    # ------------------------------------------------------------------
+
+    async def _profit_watcher_loop(self) -> None:
+        """
+        Параллельный цикл watcher'а. Не вмешивается в основной rebalance:
+        вся работа с брокером — только под self._cycle_lock.
+
+        Структура итерации:
+          1) Сон profit_watcher_interval_seconds (с возможностью раннего выхода
+             по self._shutdown_event).
+          2) Жёсткие гарды (final_liquidation, market window, есть ли позиции).
+          3) Под lock'ом: опрос цен → выбор позиций с PnL ≥ take_profit_pct →
+             close_position по каждой → опциональный мини-replace (один новый
+             актив на освободившийся cash, без flatten остальных).
+
+        Исключения:
+          * CancelledError — корректный shutdown.
+          * Прочие исключения — логируем и переходим к следующей итерации
+            (одна сбойная итерация не должна обрушить watcher).
+        """
+        interval = max(5, int(self.settings.schedule.profit_watcher_interval_seconds))
+        logger.info("Profit watcher loop started (interval=%ss)", interval)
+        try:
+            while self._running:
+                # Сон с возможностью выйти при shutdown_event.
+                try:
+                    await asyncio.wait_for(
+                        self._shutdown_event.wait(), timeout=interval
+                    )
+                    break  # shutdown_event сработал → выход
+                except asyncio.TimeoutError:
+                    pass
+
+                if not self._running:
+                    break
+
+                try:
+                    # Жёсткие гарды без удержания lock'а.
+                    if self._is_past_final_liquidation():
+                        continue
+                    now_local = datetime.now(tz=TZ).astimezone()
+                    if not self._is_within_market_window(now_local):
+                        continue
+                    if not self.portfolio or not self.portfolio.positions:
+                        continue
+
+                    # Не блокируем основной цикл бесконечно: если он сейчас в
+                    # критической секции (flatten/LLM/open) — просто пропускаем
+                    # эту итерацию и проверим на следующей.
+                    if self._cycle_lock.locked():
+                        logger.debug(
+                            "Profit watcher skip iteration: main cycle holds the lock"
+                        )
+                        continue
+
+                    async with self._cycle_lock:
+                        # Повторная проверка под lock'ом: за время ожидания
+                        # основной цикл мог изменить состояние.
+                        if self._is_past_final_liquidation():
+                            continue
+                        if not self.portfolio or not self.portfolio.positions:
+                            continue
+                        await self._check_and_handle_profit_takes()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — любой сбой не должен ронять watcher
+                    logger.error(
+                        "Profit watcher iteration error: %s", exc, exc_info=True
+                    )
+                    self.db.log_event(
+                        "ERROR",
+                        f"Profit watcher iteration error: {exc}",
+                        component="profit_watcher",
+                    )
+        except asyncio.CancelledError:
+            logger.info("Profit watcher loop cancelled")
+            raise
+        finally:
+            logger.info("Profit watcher loop stopped")
+
+    async def _check_and_handle_profit_takes(self) -> None:
+        """
+        Одна итерация watcher'а под уже взятым self._cycle_lock.
+
+        Алгоритм:
+          1) Запросить текущие цены всех открытых позиций.
+          2) Для каждой посчитать PnL%:
+               long:  (price/entry - 1) * 100
+               short: (entry/price - 1) * 100  (прибыль = цена упала)
+          3) Отфильтровать по profit_watcher_min_hold_minutes (антишум).
+          4) Закрыть каждую достигшую порога позицию через executor.close_position.
+          5) Если хоть что-то закрыли и replace включён — запустить мини-replace.
+        """
+        tickers = [p.ticker for p in self.portfolio.positions]
+        if not tickers:
+            return
+
+        current_prices = await self.moex_client.get_current_prices(tickers)
+        if not current_prices:
+            logger.warning(
+                "PROFIT WATCHER: не удалось получить текущие цены для %s — пропуск",
+                tickers,
+            )
+            return
+
+        tp_pct = float(self.settings.schedule.profit_watcher_take_profit_pct)
+        apply_shorts = bool(self.settings.schedule.profit_watcher_apply_to_shorts)
+        min_hold_min = max(0, int(self.settings.schedule.profit_watcher_min_hold_minutes))
+        now = datetime.now(tz=TZ)
+
+        # Кандидаты на закрытие: (position, current_price, pnl_pct, side_label).
+        candidates: list[tuple[Position, Decimal, float, str]] = []
+        for pos in list(self.portfolio.positions):
+            px = current_prices.get(pos.ticker)
+            if px is None or px <= 0:
+                continue
+            if pos.entry_price <= 0:
+                continue
+
+            is_short = pos.shares < 0
+            if is_short and not apply_shorts:
+                continue
+
+            hold_min = (now - pos.entry_time).total_seconds() / 60.0
+            if hold_min < min_hold_min:
+                continue
+
+            if is_short:
+                pnl_pct = float((pos.entry_price - px) / pos.entry_price * Decimal("100"))
+                side = "SHORT"
+            else:
+                pnl_pct = float((px - pos.entry_price) / pos.entry_price * Decimal("100"))
+                side = "LONG"
+
+            # Обновим cached current_price для дальнейшего использования (логи и т.п.)
+            pos.current_price = px
+
+            if pnl_pct >= tp_pct:
+                candidates.append((pos, px, pnl_pct, side))
+
+        if not candidates:
+            return
+
+        logger.info(LOG_SEPARATOR)
+        logger.info(
+            "PROFIT WATCHER trigger: threshold=%.2f%%, к закрытию %s позиц.: %s",
+            tp_pct,
+            len(candidates),
+            ", ".join(
+                f"{p.ticker}({side} entry={p.entry_price} px={px} pnl=+{pnl:.2f}%)"
+                for p, px, pnl, side in candidates
+            ),
+        )
+        logger.info(LOG_SEPARATOR)
+
+        closed_tickers: list[str] = []
+        for pos, px, pnl_pct, side in candidates:
+            try:
+                trade = await self.executor.close_position(
+                    pos,
+                    self.portfolio,
+                    reason=f"profit-watcher-take(+{pnl_pct:.2f}%)",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "PROFIT WATCHER: исключение при close_position %s: %s",
+                    pos.ticker, exc, exc_info=True,
+                )
+                continue
+            if trade is None:
+                logger.warning(
+                    "PROFIT WATCHER: close_position вернул None для %s (+%.2f%%) — "
+                    "пропускаем (replace для этого тикера тоже не делаем)",
+                    pos.ticker, pnl_pct,
+                )
+                continue
+            logger.info(
+                "PROFIT WATCHER closed %s %s pnl=+%.2f%% @ ~%s",
+                pos.ticker, side, pnl_pct, px,
+            )
+            closed_tickers.append(pos.ticker)
+
+        # Синхронизируем локальный портфель с брокером и сохраняем снимок.
+        await self._refresh_local_positions_from_broker()
+        self.portfolio.timestamp = datetime.now(tz=TZ)
+        self.db.save_portfolio_snapshot(self.portfolio)
+
+        if not closed_tickers:
+            return
+
+        replace_enabled = bool(self.settings.schedule.profit_watcher_replace_after_close)
+        if not replace_enabled:
+            logger.info(
+                "PROFIT WATCHER: replace_after_close=false — освобождённый cash "
+                "оставляем до следующего основного цикла"
+            )
+            return
+
+        if self._is_past_final_liquidation():
+            logger.info(
+                "PROFIT WATCHER: дедлайн final_liquidation_at — replace отменён, "
+                "новые позиции не открываем"
+            )
+            return
+
+        await self._run_replacement_for_freed_cash(
+            exclude_tickers=set(closed_tickers)
+        )
+
+    async def _run_replacement_for_freed_cash(
+        self, *, exclude_tickers: set[str]
+    ) -> None:
+        """
+        Мини-цикл замены после фиксации прибыли watcher'ом.
+
+        Отличается от полного `_run_trading_cycle` тем, что:
+          * НЕ выполняет flatten остальных открытых позиций;
+          * выбирает ОДИН лучший новый актив (не входящий в exclude_tickers
+            и не дублирующий уже открытые позиции);
+          * открывает его взвешенно на весь освободившийся allocatable cash.
+
+        Использует тот же стек, что и основной цикл: screener → boosting →
+        technical → LLM (judge.batch_decide_with_llm_two_pass) → _hybrid_score.
+        Это гарантирует консистентность критериев отбора.
+        """
+        allocatable = await self._get_rebalance_allocatable_cash()
+        if allocatable <= 0:
+            logger.warning(
+                "PROFIT WATCHER replace: allocatable cash=%s — пропуск (нечего вкладывать)",
+                allocatable,
+            )
+            return
+
+        open_tickers = {p.ticker for p in self.portfolio.positions}
+        blocked = set(exclude_tickers) | open_tickers
+        logger.info(
+            "PROFIT WATCHER replace: ищем 1 новый актив (cash=%s, exclude=%s, open=%s)",
+            allocatable, sorted(exclude_tickers), sorted(open_tickers),
+        )
+
+        candidates = await self.screener.screen()
+        if not candidates:
+            logger.warning("PROFIT WATCHER replace: screener вернул пустой список")
+            return
+
+        candidates_filtered = [c for c in candidates if c.ticker not in blocked]
+        if not candidates_filtered:
+            logger.warning(
+                "PROFIT WATCHER replace: после фильтрации blocked=%s "
+                "не осталось кандидатов — replace отменён",
+                sorted(blocked),
+            )
+            return
+
+        boosting_signals = await self.signal_agent.generate_boosting_signals(
+            candidates_filtered
+        )
+        technical_signals = await self.signal_agent.generate_signals(
+            candidates_filtered
+        )
+
+        tickers_all = [c.ticker for c in candidates_filtered]
+        current_prices = await self.moex_client.get_current_prices(tickers_all)
+        prices_float = {k: float(v) for k, v in current_prices.items()}
+        boosting_signals = _complete_boosting_for_llm(
+            candidates_filtered, boosting_signals, prices_float
+        )
+
+        imoex_context = await self.moex_client.get_imoex_market_context()
+        decisions = self.judge.batch_decide_with_llm_two_pass(
+            candidates=candidates_filtered,
+            boosting_signals=boosting_signals,
+            current_prices=prices_float,
+            cash_rub=float(allocatable),
+            open_positions=len(self.portfolio.positions),
+            market_context=imoex_context,
+            technical_signals=technical_signals,
+        )
+
+        max_shorts = max(0, int(self.settings.schedule.rebalance_max_shorts))
+        current_shorts = sum(1 for p in self.portfolio.positions if p.shares < 0)
+
+        ranked: list[tuple[float, TradeDecision]] = []
+        for d in decisions:
+            if d.action not in {DecisionAction.BUY, DecisionAction.SELL}:
+                continue
+            if d.ticker in blocked:
+                continue
+            if d.action == DecisionAction.SELL and current_shorts >= max_shorts:
+                logger.info(
+                    "PROFIT WATCHER replace skip SHORT %s: лимит шортов %s/%s",
+                    d.ticker, current_shorts, max_shorts,
+                )
+                continue
+            sig = boosting_signals.get(d.ticker)
+            proba_up = float(getattr(sig, "proba_up", 0.5))
+            conf = max(0.0, min(1.0, float(d.confidence)))
+            score, ml_signed = self._hybrid_score(
+                action=d.action, conf=conf, proba_up=proba_up
+            )
+            logger.info(
+                "PROFIT WATCHER replace candidate %s action=%s score=%.4f "
+                "conf=%.4f proba_up=%.4f ml_signed=%+.3f [%s]",
+                d.ticker, d.action.value, score, conf, proba_up, ml_signed,
+                self._agreement_label(ml_signed),
+            )
+            ranked.append((score, d))
+
+        if not ranked:
+            logger.warning(
+                "PROFIT WATCHER replace: нет actionable BUY/SELL после LLM — "
+                "cash остаётся свободным до следующего основного цикла"
+            )
+            return
+
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_decision = ranked[0]
+        if best_score <= 0:
+            logger.warning(
+                "PROFIT WATCHER replace: лучший score=%.4f <= 0 "
+                "(LLM против бустинга) — замена отменена",
+                best_score,
+            )
+            return
+
+        logger.info(
+            "PROFIT WATCHER replace: открываем %s action=%s score=%.4f cash=%s",
+            best_decision.ticker, best_decision.action.value, best_score, allocatable,
+        )
+        await self._open_weighted_position(best_decision, allocatable)
+
+        self.portfolio.timestamp = datetime.now(tz=TZ)
+        self.db.save_portfolio_snapshot(self.portfolio)
+
     def _next_cycle_timeout_seconds(self) -> int:
         """Пауза до следующего цикла: тестовые минуты или rebalance_day_pattern (дни)."""
         now_local = datetime.now(tz=TZ).astimezone()
@@ -1085,11 +1427,35 @@ class TradingBot:
                 else " | final_liquidation_at=<disabled>"
             )
         )
+
+        # Параллельная фоновая задача — profit watcher. Координируется с
+        # основным циклом через self._cycle_lock, поэтому может запускаться
+        # независимо: critical-section всегда у одного владельца за раз.
+        if bool(getattr(self.settings.schedule, "profit_watcher_enabled", False)):
+            self._profit_watcher_task = asyncio.create_task(
+                self._profit_watcher_loop(), name="profit_watcher_loop"
+            )
+            logger.info(
+                "Profit watcher запущен параллельно основному циклу: "
+                "interval=%ss take_profit=%.2f%% min_hold=%smin "
+                "replace_after_close=%s apply_to_shorts=%s",
+                int(self.settings.schedule.profit_watcher_interval_seconds),
+                float(self.settings.schedule.profit_watcher_take_profit_pct),
+                int(self.settings.schedule.profit_watcher_min_hold_minutes),
+                bool(self.settings.schedule.profit_watcher_replace_after_close),
+                bool(self.settings.schedule.profit_watcher_apply_to_shorts),
+            )
+        else:
+            logger.info(
+                "Profit watcher выключен (schedule.profit_watcher_enabled=false)"
+            )
+
         while self._running:
             try:
                 # 1) Жёсткий дедлайн полной ликвидации — приоритет выше окна торгов.
                 if self._is_past_final_liquidation():
-                    await self._perform_final_liquidation()
+                    async with self._cycle_lock:
+                        await self._perform_final_liquidation()
                     break
 
                 now_local = datetime.now(tz=TZ).astimezone()
@@ -1115,11 +1481,16 @@ class TradingBot:
                         pass
                     continue
 
-                await self.run_cycle()
+                # Основной rebalance — под общим lock'ом, чтобы profit-watcher
+                # никогда не дёрнул close_position/open во время flatten или
+                # взвешенного входа.
+                async with self._cycle_lock:
+                    await self.run_cycle()
 
                 # 2) После цикла снова проверяем дедлайн (мог наступить за время цикла).
                 if self._is_past_final_liquidation():
-                    await self._perform_final_liquidation()
+                    async with self._cycle_lock:
+                        await self._perform_final_liquidation()
                     break
 
                 timeout_seconds = self._next_cycle_timeout_seconds()
@@ -1180,7 +1551,20 @@ class TradingBot:
         
         self._running = False
         self.monitor.stop()
-        
+
+        # Останавливаем profit-watcher (если был запущен). Cancel + await на
+        # завершение, чтобы не оставить «висящий» Task в event loop.
+        if self._profit_watcher_task is not None and not self._profit_watcher_task.done():
+            logger.info("Cancelling profit watcher task...")
+            self._profit_watcher_task.cancel()
+            try:
+                await self._profit_watcher_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.warning("Profit watcher task ended with error: %s", e)
+            self._profit_watcher_task = None
+
         # Save final portfolio state
         if self.portfolio:
             self.portfolio.timestamp = datetime.now(tz=TZ)
