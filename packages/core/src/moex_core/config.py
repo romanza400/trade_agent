@@ -136,6 +136,26 @@ class ScheduleSettings(BaseSettings):
     # NOTE: hold считается календарно, без учёта закрытых рынков (упрощение).
     rebalance_skip_fresh_positions_minutes: int = 0
 
+    # ---- Time Checker (возрастная фиксация прибыли) ----
+    # Отдельный параллельный цикл (не связан с risk watcher'ом). Каждые
+    # time_checker_interval_seconds проходит по позициям и закрывает те,
+    # которые:
+    #   a) старше time_checker_max_hold_minutes минут (по реестру entry_time);
+    #   b) находятся в плюсе (PnL > 0).
+    # Смысл: позиция живёт достаточно долго → пусть фиксирует прибыль, даже
+    # если она не дотянула до TP%. Если PnL ≤ 0 — не трогаем, ждём или SL.
+    time_checker_enabled: bool = True
+    time_checker_interval_seconds: int = 3600  # 1 час
+    time_checker_max_hold_minutes: int = 330   # ~5.5 часов
+
+    # ---- Graceful Shutdown (закрытие позиций по SIGTERM) ----
+    # Когда контейнер получает SIGTERM (docker stop / k8s preStop), бот:
+    #   1) request_shutdown() → _shutdown_event.set()
+    #   2) в shutdown() закрывает ВСЕ открытые позиции у брокера (graceful_shutdown_close_positions=true)
+    #   3) завершается.
+    # Если false — при SIGTERM позиции остаются у брокера (старое поведение).
+    graceful_shutdown_close_positions: bool = True
+
 
 class DataSettings(BaseSettings):
     """Data storage and API settings."""

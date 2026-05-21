@@ -166,6 +166,8 @@ class TradingBot:
         # в run(), отменяется в shutdown(). Имя поля и метода оставлено как
         # _profit_watcher_* для минимизации диффа; семантика — общий risk watcher.
         self._profit_watcher_task: Optional[asyncio.Task] = None
+        # Фоновая задача time-checker'а (возрастная фиксация прибыли).
+        self._time_checker_task: Optional[asyncio.Task] = None
         # Счётчик итераций watcher'а — нужен только для лога формата
         # "RISK WATCHER iter#N", чтобы было видно «дыхание» в продакшен-логах.
         self._risk_watcher_iter: int = 0
@@ -1795,6 +1797,153 @@ class TradingBot:
         self.portfolio.timestamp = datetime.now(tz=TZ)
         self.db.save_portfolio_snapshot(self.portfolio)
 
+    # ------------------------------------------------------------------
+    # Time Checker — возрастная фиксация прибыли (отдельный loop)
+    # ------------------------------------------------------------------
+
+    async def _time_checker_loop(self) -> None:
+        """
+        Параллельный цикл TIME CHECKER. Каждый час проверяет позиции и закрывает
+        те, которые:
+          a) старше time_checker_max_hold_minutes,
+          b) находятся в плюсе (PnL > 0).
+
+        Координируется с основным циклом и risk watcher'ом через self._cycle_lock.
+        """
+        sched = self.settings.schedule
+        interval = max(60, int(getattr(sched, "time_checker_interval_seconds", 3600)))
+        max_hold_min = max(1, int(getattr(sched, "time_checker_max_hold_minutes", 330)))
+        logger.info(
+            "TIME CHECKER loop started (interval=%ss, max_hold=%smin)",
+            interval, max_hold_min,
+        )
+        try:
+            while self._running:
+                # Сон с возможностью раннего выхода по shutdown_event.
+                try:
+                    await asyncio.wait_for(
+                        self._shutdown_event.wait(), timeout=interval
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    pass
+
+                if not self._running:
+                    break
+
+                try:
+                    # Гарды без lock'а
+                    if self._is_past_final_liquidation():
+                        continue
+                    now_local = datetime.now(tz=TZ).astimezone()
+                    if not self._is_within_market_window(now_local):
+                        continue
+                    if not self.portfolio or not self.portfolio.positions:
+                        continue
+                    if self._cycle_lock.locked():
+                        logger.info("TIME CHECKER: main cycle holds lock — skip")
+                        continue
+
+                    async with self._cycle_lock:
+                        if not self.portfolio or not self.portfolio.positions:
+                            continue
+                        await self._check_and_close_aged_positions(max_hold_min)
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "TIME CHECKER error: %s", exc, exc_info=True
+                    )
+        except asyncio.CancelledError:
+            logger.info("TIME CHECKER loop cancelled")
+            raise
+        finally:
+            logger.info("TIME CHECKER loop stopped")
+
+    async def _check_and_close_aged_positions(self, max_hold_min: int) -> None:
+        """
+        Один проход time checker'а: найти позиции старше max_hold_min с PnL > 0 и закрыть.
+        Вызывается под self._cycle_lock.
+        """
+        tickers = [p.ticker for p in self.portfolio.positions]
+        if not tickers:
+            return
+
+        current_prices = await self.moex_client.get_current_prices(tickers)
+        if not current_prices:
+            return
+
+        closed_any = False
+        for pos in list(self.portfolio.positions):
+            age_min = self._get_position_age_minutes(pos.ticker)
+            if age_min is None:
+                # Возраст неизвестен (после рестарта) — не трогаем.
+                continue
+            if age_min < max_hold_min:
+                continue
+
+            px = current_prices.get(pos.ticker)
+            if px is None or px <= 0:
+                continue
+            if pos.entry_price <= 0:
+                continue
+
+            # Вычислить PnL
+            is_short = pos.shares < 0
+            if is_short:
+                pnl_pct = float((pos.entry_price - px) / pos.entry_price * Decimal("100"))
+            else:
+                pnl_pct = float((px - pos.entry_price) / pos.entry_price * Decimal("100"))
+
+            if pnl_pct <= 0:
+                # Не в прибыли — не трогаем.
+                logger.info(
+                    "TIME CHECKER: %s held=%.0fmin pnl=%+.2f%% (≤0) — skip",
+                    pos.ticker, age_min, pnl_pct,
+                )
+                continue
+
+            # В прибыли и старше порога → закрываем.
+            side = "SHORT" if is_short else "LONG"
+            logger.info(LOG_SEPARATOR)
+            logger.info(
+                "TIME CHECKER: closing %s %s held=%.0fmin pnl=+%.2f%% (> %smin in profit)",
+                pos.ticker, side, age_min, pnl_pct, max_hold_min,
+            )
+            logger.info(LOG_SEPARATOR)
+
+            pos.current_price = px
+            close_reason = f"time-checker(held={int(age_min)}min, pnl=+{pnl_pct:.2f}%)"
+            try:
+                trade = await self.executor.close_position(
+                    pos, self.portfolio, reason=close_reason
+                )
+                if trade:
+                    self._drop_entry_time(pos.ticker)
+                    closed_any = True
+                    logger.info(
+                        "TIME CHECKER closed %s %s pnl=+%.2f%%",
+                        pos.ticker, side, pnl_pct,
+                    )
+                    self.db.log_event(
+                        "INFO",
+                        f"time_checker_close ticker={pos.ticker} side={side} "
+                        f"pnl_pct=+{pnl_pct:.2f} held_min={int(age_min)}",
+                        component="time_checker",
+                    )
+            except Exception as exc:
+                logger.error(
+                    "TIME CHECKER: error closing %s: %s", pos.ticker, exc, exc_info=True
+                )
+
+        if closed_any:
+            await self._refresh_local_positions_from_broker()
+            self.portfolio.timestamp = datetime.now(tz=TZ)
+            self.db.save_portfolio_snapshot(self.portfolio)
+
+    # ------------------------------------------------------------------
+
     def _next_cycle_timeout_seconds(self) -> int:
         """Пауза до следующего цикла: тестовые минуты или rebalance_day_pattern (дни)."""
         now_local = datetime.now(tz=TZ).astimezone()
@@ -1916,6 +2065,19 @@ class TradingBot:
                 "Risk watcher выключен (schedule.profit_watcher_enabled=false)"
             )
 
+        # Параллельная фоновая задача — TIME CHECKER (возрастная фиксация прибыли).
+        if bool(getattr(sched, "time_checker_enabled", False)):
+            self._time_checker_task = asyncio.create_task(
+                self._time_checker_loop(), name="time_checker_loop"
+            )
+            logger.info(
+                "Time checker запущен: interval=%ss, max_hold=%smin",
+                int(getattr(sched, "time_checker_interval_seconds", 3600)),
+                int(getattr(sched, "time_checker_max_hold_minutes", 330)),
+            )
+        else:
+            logger.info("Time checker выключен (schedule.time_checker_enabled=false)")
+
         while self._running:
             try:
                 # 1) Жёсткий дедлайн полной ликвидации — приоритет выше окна торгов.
@@ -2031,6 +2193,24 @@ class TradingBot:
                 logger.warning("Risk watcher task ended with error: %s", e)
             self._profit_watcher_task = None
 
+        # Останавливаем time-checker (если был запущен).
+        if self._time_checker_task is not None and not self._time_checker_task.done():
+            logger.info("Cancelling time checker task...")
+            self._time_checker_task.cancel()
+            try:
+                await self._time_checker_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.warning("Time checker task ended with error: %s", e)
+            self._time_checker_task = None
+
+        # Graceful shutdown: закрыть все позиции у брокера перед выходом
+        # (если включено в конфиге). Это нужно при SIGTERM в контейнере,
+        # чтобы не оставлять «висящие» позиции без управления.
+        if bool(getattr(self.settings.schedule, "graceful_shutdown_close_positions", False)):
+            await self._graceful_shutdown_close_all()
+
         # Save final portfolio state
         if self.portfolio:
             self.portfolio.timestamp = datetime.now(tz=TZ)
@@ -2042,6 +2222,35 @@ class TradingBot:
         self.db.close()
         
         logger.info("Trading bot shutdown complete")
+
+    async def _graceful_shutdown_close_all(self) -> None:
+        """
+        При graceful shutdown (SIGTERM) закрыть ВСЕ позиции у брокера.
+        Не повторяем многократно как в final_liquidation — один проход,
+        но с retry через _flatten_broker_positions_at_cycle_start.
+        """
+        logger.info(LOG_SEPARATOR)
+        logger.info("GRACEFUL SHUTDOWN: closing all positions before exit...")
+        logger.info(LOG_SEPARATOR)
+        try:
+            ok = await self._flatten_broker_positions_at_cycle_start(
+                max_flatten_rounds=10,
+                settle_after_parallel_sec=2.0,
+                flatten_max_close_legs=30,
+                log_prefix="GRACEFUL SHUTDOWN",
+            )
+            if ok:
+                logger.info("GRACEFUL SHUTDOWN: all positions closed successfully")
+            else:
+                remaining = await self.executor.sync_positions_with_broker()
+                tails = {t: int(q) for t, q in remaining.items() if int(q) != 0}
+                logger.warning(
+                    "GRACEFUL SHUTDOWN: some positions remain at broker: %s", tails
+                )
+        except Exception as exc:
+            logger.error(
+                "GRACEFUL SHUTDOWN: error closing positions: %s", exc, exc_info=True
+            )
     
     def request_shutdown(self) -> None:
         """Request a graceful shutdown."""
