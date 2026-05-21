@@ -562,9 +562,11 @@ class NewsAgent:
         """Get API key from constructor or environment."""
         if self.api_key:
             return self.api_key
-        key = os.getenv("POLZA_API_KEY") or os.getenv("POLZA_AI_API_KEY", "")
+        key = os.getenv("POLZA_API_KEY")
         if not key:
-            raise RuntimeError("POLZA_API_KEY (or POLZA_AI_API_KEY) not set")
+            raise RuntimeError("POLZA_API_KEY not set")
+        self.api_key = key
+        logger.info(f"POLZA_API_KEY initialized for news agent {self.api_key[:5]}...")
         return key
 
     def decide(
