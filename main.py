@@ -78,7 +78,7 @@ from moex_core import (
     get_settings,
 )
 from moex_data import DatabaseManager, MoexISSClient, OHLCVStorage
-from moex_signals import TechnicalAnalyzer
+from moex_signals import TechnicalAnalyzer, compute_price_dynamics
 from moex_agents import JudgeAgent, TechnicalSignalAgent, UniverseScreener
 from moex_risk import RiskManager
 from moex_execution import ExecutionAgent, PositionMonitor
@@ -573,6 +573,23 @@ class TradingBot:
         boosting_signals = await self.signal_agent.generate_boosting_signals(candidates)
         technical_signals = await self.signal_agent.generate_signals(candidates)
 
+        # Compute price dynamics from cached candles for each candidate
+        price_dynamics_map: dict[str, dict] = {}
+        for candidate in candidates:
+            candle_df = self.storage.load_candles(candidate.ticker)
+            if not candle_df.empty:
+                price_dynamics_map[candidate.ticker] = compute_price_dynamics(candle_df)
+            else:
+                price_dynamics_map[candidate.ticker] = {
+                    "range_pct_5d": None,
+                    "signed_return_5d": None,
+                    "avg_daily_range_pct": None,
+                    "trendiness": None,
+                }
+        logger.info(
+            "Price dynamics computed for %s tickers", len(price_dynamics_map)
+        )
+
         tickers_all = [c.ticker for c in candidates]
         current_prices = await self.moex_client.get_current_prices(tickers_all)
         prices_float = {k: float(v) for k, v in current_prices.items()}
@@ -600,6 +617,7 @@ class TradingBot:
             open_positions=len(self.portfolio.positions),
             market_context=imoex_context,
             technical_signals=technical_signals,
+            price_dynamics=price_dynamics_map,
         )
 
         _n_buy = sum(1 for d in decisions if d.action == DecisionAction.BUY)
@@ -1689,6 +1707,20 @@ class TradingBot:
             candidates_filtered
         )
 
+        # Compute price dynamics for replacement candidates
+        price_dynamics_map_replace: dict[str, dict] = {}
+        for candidate in candidates_filtered:
+            candle_df = self.storage.load_candles(candidate.ticker)
+            if not candle_df.empty:
+                price_dynamics_map_replace[candidate.ticker] = compute_price_dynamics(candle_df)
+            else:
+                price_dynamics_map_replace[candidate.ticker] = {
+                    "range_pct_5d": None,
+                    "signed_return_5d": None,
+                    "avg_daily_range_pct": None,
+                    "trendiness": None,
+                }
+
         tickers_all = [c.ticker for c in candidates_filtered]
         current_prices = await self.moex_client.get_current_prices(tickers_all)
         prices_float = {k: float(v) for k, v in current_prices.items()}
@@ -1705,6 +1737,7 @@ class TradingBot:
             open_positions=len(self.portfolio.positions),
             market_context=imoex_context,
             technical_signals=technical_signals,
+            price_dynamics=price_dynamics_map_replace,
         )
 
         max_shorts = max(0, int(self.settings.schedule.rebalance_max_shorts))

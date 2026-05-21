@@ -18,6 +18,7 @@ from moex_core import (
     UniverseCandidate,
     get_settings,
 )
+from moex_signals import compute_price_dynamics
 
 # Pass-2 review types are imported lazily inside the two-pass method to keep
 # the default import path free of news-agent dependencies (mirrors _get_news_agent).
@@ -88,6 +89,7 @@ class JudgeAgent:
         open_positions: int,
         market_context: Optional[dict] = None,
         technical_signal: Optional[TechnicalSignal] = None,
+        price_dynamics_data: Optional[dict] = None,
     ) -> TradeDecision:
         """
         Make a trading decision using LLM-based news agent.
@@ -122,7 +124,7 @@ class JudgeAgent:
                 open_positions=open_positions,
                 market_context=market_context or {},
                 technical_context=self._build_technical_context(
-                    candidate, technical_signal
+                    candidate, technical_signal, price_dynamics_data=price_dynamics_data
                 ),
             )
 
@@ -462,6 +464,7 @@ class JudgeAgent:
         market_context: Optional[dict] = None,
         technical_signals: Optional[dict[str, TechnicalSignal]] = None,
         portfolio_constraints: Optional[dict] = None,
+        price_dynamics: Optional[dict[str, dict]] = None,
     ) -> list[TradeDecision]:
         """
         Two-pass LLM decision flow:
@@ -525,6 +528,10 @@ class JudgeAgent:
             )
 
             try:
+                tech_ctx = self._build_technical_context(candidate, tech_sig)
+                # Inject price_dynamics into technical_context payload
+                if price_dynamics and candidate.ticker in price_dynamics:
+                    tech_ctx["price_dynamics"] = price_dynamics[candidate.ticker]
                 news_decision, _meta = news_agent.decide(
                     ticker=candidate.ticker,
                     current_price=float(price),
@@ -532,7 +539,7 @@ class JudgeAgent:
                     cash_rub=cash_rub,
                     open_positions=open_positions,
                     market_context=market_context or {},
-                    technical_context=self._build_technical_context(candidate, tech_sig),
+                    technical_context=tech_ctx,
                 )
                 pass1_pairs.append((candidate, news_decision))
             except Exception as e:
@@ -731,6 +738,7 @@ class JudgeAgent:
         self,
         candidate: UniverseCandidate,
         technical_signal: Optional[TechnicalSignal],
+        price_dynamics_data: Optional[dict] = None,
     ) -> dict:
         """
         Build technical indicators payload for LLM prompt.
@@ -738,9 +746,10 @@ class JudgeAgent:
         Notes:
         - Indicators are computed on 1h candles by current analyzer pipeline.
         - Include analyzer parameters so model understands feature provenance.
+        - price_dynamics: daily OHLC-based volatility/trend metrics (may be None).
         """
         signal = technical_signal
-        return {
+        result = {
             "candles_interval_minutes": 60,
             "candles_interval_label": "1h",
             "history_days": self.settings.technical.history_days,
@@ -773,4 +782,7 @@ class JudgeAgent:
                 "volume_spike": signal.volume_spike if signal else None,
             },
         }
+        if price_dynamics_data is not None:
+            result["price_dynamics"] = price_dynamics_data
+        return result
 
