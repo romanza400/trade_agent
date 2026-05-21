@@ -78,7 +78,11 @@ from moex_core import (
     get_settings,
 )
 from moex_data import DatabaseManager, MoexISSClient, OHLCVStorage
-from moex_signals import TechnicalAnalyzer, compute_price_dynamics
+from moex_signals import (
+    TechnicalAnalyzer,
+    compute_amplitude_score,
+    compute_price_dynamics,
+)
 from moex_agents import JudgeAgent, TechnicalSignalAgent, UniverseScreener
 from moex_risk import RiskManager
 from moex_execution import ExecutionAgent, PositionMonitor
@@ -197,6 +201,15 @@ class TradingBot:
         # entry_price деградирует на текущий LAST (как было раньше), но
         # хотя бы перестаёт «дрейфовать» от refresh к refresh.
         self._position_entry_prices: dict[str, Decimal] = {}
+        # Реестр позиций, открытых через mini-replace (risk watcher или
+        # time checker после своих закрытий). Ключ — тикер, значение —
+        # datetime, до которого ОСНОВНОЙ rebalance не имеет права
+        # закрывать эту позицию (расширенный иммунитет, по умолчанию 24 ч).
+        # Time checker и risk watcher этот реестр игнорируют — у них своя
+        # работа (возрастная фиксация / TP+SL). Чистится в _drop_entry_time
+        # при подтверждённом закрытии и в _refresh_local_positions_from_broker
+        # для тикеров, которых больше нет у брокера.
+        self._watcher_replace_until: dict[str, datetime] = {}
     
     async def initialize(self) -> None:
         """Initialize the bot and load state."""
@@ -389,53 +402,114 @@ class TradingBot:
 
     async def _fallback_all_in_long(self, *, reason: str) -> None:
         """
-        Fallback-сценарий: когда LLM не дала ни одного actionable решения по всему
-        universe (все skip → HOLD), бот всё равно остаётся «в рынке» и покупает
-        YDEX в лонг на весь доступный allocatable cash.
+        Fallback-сценарий: когда LLM не дала ни одного actionable решения по
+        всему universe (все skip → HOLD), бот всё равно остаётся «в рынке».
 
-        Сделано как отдельная ветка, чтобы не пересекаться с обычным ранжированием:
-        вызывается только из `_run_trading_cycle`, когда `ranked_items` пуст.
+        Вместо концентрации в одном тикере (старое поведение — весь капитал
+        в YDEX) распределяем allocatable cash РАВНЫМИ долями между TOP-N
+        тикерами по ``amplitude_score`` (агрегированная метрика активности —
+        см. ``compute_amplitude_score``). N = ``rebalance_top_n``, но не больше 3.
+
+        Принцип отбора (без LLM, по чистым числам):
+          1) Берём всех кандидатов от screener'а.
+          2) Считаем для каждого ``amplitude_score`` из дневных свечей.
+          3) Сортируем по убыванию, берём первые N.
+          4) Открываем равными долями (cash / N).
+
+        Если ни у одного тикера нет данных для amplitude_score (свежий тикер,
+        пустой кэш) — последний резерв: одна позиция в ``YDEX`` на весь cash.
 
         Учитывается дедлайн final_liquidation_at и наличие кэша.
         """
-        fallback_ticker = "YDEX"
+        target_n = max(1, min(3, int(self.settings.schedule.rebalance_top_n)))
         logger.warning(
-            "FALLBACK long activated (%s): no actionable LLM signals — "
-            "buying %s long with full allocatable cash",
-            reason,
-            fallback_ticker,
+            "FALLBACK activated (%s): no actionable LLM signals — "
+            "распределяем cash между TOP-%d по amplitude_score",
+            reason, target_n,
         )
 
         if self._is_past_final_liquidation():
             logger.warning(
-                "Final liquidation deadline reached — skipping FALLBACK long"
+                "Final liquidation deadline reached — skipping FALLBACK"
             )
             return
 
         fallback_cash = await self._get_rebalance_allocatable_cash()
         if fallback_cash <= 0:
             logger.warning(
-                "FALLBACK long skipped: no allocatable cash (%s)", fallback_cash
+                "FALLBACK skipped: no allocatable cash (%s)", fallback_cash
             )
             return
 
-        fallback_decision = TradeDecision(
-            ticker=fallback_ticker,
-            timestamp=datetime.now(tz=TZ),
-            action=DecisionAction.BUY,
-            confidence=0.5,
-            reason=(
-                f"FALLBACK long: all LLM decisions were skip/HOLD ({reason}) → "
-                f"buy {fallback_ticker} long with full allocatable cash"
-            ),
+        # Считаем amplitude_score по всем кандидатам, сортируем и берём TOP-N.
+        candidates = await self.screener.screen()
+        scored: list[tuple[float, str]] = []
+        for c in candidates:
+            candle_df = self.storage.load_candles(c.ticker)
+            if candle_df.empty:
+                continue
+            pd_data = compute_price_dynamics(candle_df)
+            amp = compute_amplitude_score(pd_data)
+            if amp is None:
+                continue
+            scored.append((amp, c.ticker))
+
+        if scored:
+            scored.sort(reverse=True)
+            basket = [t for _, t in scored[:target_n]]
+            basket_scores = {t: amp for amp, t in scored[:target_n]}
+            logger.info(
+                "FALLBACK basket by amplitude_score: %s",
+                {t: round(basket_scores[t], 3) for t in basket},
+            )
+        else:
+            # Нет данных для amplitude_score нигде — последний резерв: YDEX.
+            basket = ["YDEX"]
+            basket_scores = {}
+            logger.warning(
+                "FALLBACK: no amplitude_score data — последний резерв YDEX"
+            )
+
+        per_leg_target = (
+            (fallback_cash / Decimal(len(basket))).quantize(Decimal("0.01"))
+        )
+        logger.info(
+            "FALLBACK distributed: cash=%s split into %d ног по ~%s",
+            fallback_cash, len(basket), per_leg_target,
         )
 
-        logger.info(
-            "FALLBACK long: opening %s with full allocatable cash=%s",
-            fallback_ticker,
-            fallback_cash,
-        )
-        await self._open_weighted_position(fallback_decision, fallback_cash)
+        for ticker in basket:
+            if self._is_past_final_liquidation():
+                logger.warning(
+                    "FALLBACK: дедлайн внутри распределения — оставшиеся ноги пропущены"
+                )
+                break
+            alloc_now = await self._get_rebalance_allocatable_cash()
+            if alloc_now <= 0:
+                logger.warning(
+                    "FALLBACK: allocatable cash исчерпан, оставшиеся ноги пропущены"
+                )
+                break
+            leg_target = min(per_leg_target, alloc_now)
+            amp_note = (
+                f" amp_score={basket_scores[ticker]:.3f}"
+                if ticker in basket_scores else ""
+            )
+            decision = TradeDecision(
+                ticker=ticker,
+                timestamp=datetime.now(tz=TZ),
+                action=DecisionAction.BUY,
+                confidence=0.5,
+                reason=(
+                    f"FALLBACK distributed long ({reason}):{amp_note}; "
+                    f"basket={basket}, leg={leg_target}"
+                ),
+            )
+            logger.info(
+                "FALLBACK leg: %s target_rub=%s%s",
+                ticker, leg_target, amp_note,
+            )
+            await self._open_weighted_position(decision, leg_target)
 
         self.portfolio.timestamp = datetime.now(tz=TZ)
         self.db.save_portfolio_snapshot(self.portfolio)
@@ -459,45 +533,69 @@ class TradingBot:
         )
 
         # ---- Защита свежих позиций ----------------------------------------
-        # Берём snapshot брокера, чтобы решать только по реальным позициям.
-        # Тикер считается «свежим», если он у брокера И в реестре entry_time
-        # его возраст < skip_threshold_min. Если skip_threshold_min == 0 —
-        # старое поведение (флэтить всё).
+        # Тикер защищён ОДНИМ ИЗ двух механизмов:
+        #   1) Стандартная свежесть: open ≤ rebalance_skip_fresh_positions_minutes
+        #      минут назад (по реестру _position_entry_times).
+        #   2) Watcher-replace иммунитет: позиция открыта через mini-replace
+        #      (risk watcher или time checker) и до сих пор в окне
+        #      watcher_replace_immunity_minutes (по реестру _watcher_replace_until).
+        # Если обе защиты выключены (=0) и реестры пусты — старое поведение.
+        # Time checker и risk watcher эти защиты игнорируют — у них своя работа.
         protected_tickers: set[str] = set()
         protected_long_count = 0
         protected_short_count = 0
         skip_threshold_min = int(
             getattr(self.settings.schedule, "rebalance_skip_fresh_positions_minutes", 0)
         )
-        if skip_threshold_min > 0:
+        immunity_minutes = int(
+            getattr(self.settings.schedule, "watcher_replace_immunity_minutes", 0)
+        )
+        if skip_threshold_min > 0 or immunity_minutes > 0:
             broker_snapshot = await self.executor.sync_positions_with_broker()
+            now_protect = datetime.now(tz=TZ)
             for ticker, qty in broker_snapshot.items():
                 shares = int(qty)
                 if shares == 0:
                     continue
-                age_min = self._get_position_age_minutes(ticker)
-                if age_min is None:
-                    # Возраст неизвестен (после рестарта бота / внешний хвост).
-                    # Безопасный по умолчанию вариант — НЕ защищать: пусть
-                    # rebalance переоткроется по актуальным сигналам.
+                protect_reason: Optional[str] = None
+                # (1) обычная свежесть
+                if skip_threshold_min > 0:
+                    age_min = self._get_position_age_minutes(ticker)
+                    if age_min is not None and age_min < skip_threshold_min:
+                        entry_iso = (
+                            self._position_entry_times[ticker].isoformat()
+                            if ticker in self._position_entry_times else "n/a"
+                        )
+                        protect_reason = (
+                            f"fresh (held={age_min:.1f}min < {skip_threshold_min}min, "
+                            f"entry_time={entry_iso})"
+                        )
+                # (2) watcher-replace иммунитет (даже если возраст уже больше
+                # обычного порога — главное, что watcher открыл недавно).
+                if protect_reason is None and immunity_minutes > 0:
+                    immunity_until = self._watcher_replace_until.get(ticker)
+                    if immunity_until is not None and now_protect < immunity_until:
+                        mins_left = (
+                            (immunity_until - now_protect).total_seconds() / 60.0
+                        )
+                        protect_reason = (
+                            f"watcher-replace immunity (until={immunity_until.isoformat()}, "
+                            f"~{mins_left:.1f}min left)"
+                        )
+                if protect_reason is None:
                     continue
-                if age_min < skip_threshold_min:
-                    protected_tickers.add(ticker)
-                    if shares > 0:
-                        protected_long_count += 1
-                    else:
-                        protected_short_count += 1
-                    logger.info(
-                        "REBALANCE skip fresh position: %s shares=%s (held=%.1f min < %d, "
-                        "entry_time=%s)",
-                        ticker, shares, age_min, skip_threshold_min,
-                        self._position_entry_times.get(ticker).isoformat()
-                        if self._position_entry_times.get(ticker) is not None
-                        else "n/a",
-                    )
+                protected_tickers.add(ticker)
+                if shares > 0:
+                    protected_long_count += 1
+                else:
+                    protected_short_count += 1
+                logger.info(
+                    "REBALANCE skip protected position: %s shares=%s — %s",
+                    ticker, shares, protect_reason,
+                )
             if protected_tickers:
                 logger.info(
-                    "REBALANCE protected fresh tickers: %s (long=%s short=%s)",
+                    "REBALANCE protected tickers: %s (long=%s short=%s)",
                     sorted(protected_tickers),
                     protected_long_count,
                     protected_short_count,
@@ -1107,6 +1205,9 @@ class TradingBot:
         for stale_ticker in list(self._position_entry_prices.keys()):
             if stale_ticker not in broker_tickers:
                 self._position_entry_prices.pop(stale_ticker, None)
+        for stale_ticker in list(self._watcher_replace_until.keys()):
+            if stale_ticker not in broker_tickers:
+                self._watcher_replace_until.pop(stale_ticker, None)
         self.portfolio.positions = []
         for ticker, info in detail.items():
             sh = int(info.get("shares", 0))
@@ -1179,13 +1280,40 @@ class TradingBot:
     def _drop_entry_time(self, ticker: str) -> None:
         """Удалить запись о позиции (вызывать при подтверждённом закрытии).
 
-        Чистит сразу оба реестра — entry_time и entry_price — чтобы
-        следующее открытие того же тикера зафиксировало свежий базис.
+        Чистит ВСЕ три реестра — entry_time, entry_price и watcher_replace_until —
+        чтобы следующее открытие того же тикера зафиксировало свежий базис
+        и при необходимости получило новый иммунитет.
         """
         if self._position_entry_times.pop(ticker, None) is not None:
             logger.debug("entry_time registry: %s closed, dropped", ticker)
         if self._position_entry_prices.pop(ticker, None) is not None:
             logger.debug("entry_price registry: %s closed, dropped", ticker)
+        if self._watcher_replace_until.pop(ticker, None) is not None:
+            logger.debug("watcher_replace registry: %s closed, dropped", ticker)
+
+    def _mark_watcher_replace_immunity(self, ticker: str) -> None:
+        """Поставить тикеру 24-часовой иммунитет от закрытия ОСНОВНЫМ rebalance.
+
+        Используется после успешного открытия позиции через mini-replace
+        (risk watcher или time checker). Time checker и risk watcher этот
+        иммунитет НЕ учитывают — у них своя работа.
+
+        Длительность берётся из ``schedule.watcher_replace_immunity_minutes``.
+        Если параметр 0 — иммунитет не ставится (поведение совместимое
+        со «старым»: только обычная защита rebalance_skip_fresh_positions_minutes).
+        """
+        minutes = int(
+            getattr(self.settings.schedule, "watcher_replace_immunity_minutes", 0)
+        )
+        if minutes <= 0:
+            return
+        until = datetime.now(tz=TZ) + timedelta(minutes=minutes)
+        self._watcher_replace_until[ticker] = until
+        logger.info(
+            "watcher_replace immunity set: %s protected from main rebalance "
+            "until %s (~%d min)",
+            ticker, until.isoformat(), minutes,
+        )
 
     def _get_position_age_minutes(self, ticker: str) -> Optional[float]:
         """Сколько минут позиция держится по устойчивому реестру.
@@ -1794,6 +1922,12 @@ class TradingBot:
         )
         await self._open_weighted_position(best_decision, allocatable)
 
+        # Если позиция реально открылась (есть запись в реестре entry_time) —
+        # ставим расширенный иммунитет на 24 часа от закрытия ОСНОВНЫМ
+        # rebalance. Time checker и risk watcher этот иммунитет не учитывают.
+        if best_decision.ticker in self._position_entry_times:
+            self._mark_watcher_replace_immunity(best_decision.ticker)
+
         self.portfolio.timestamp = datetime.now(tz=TZ)
         self.db.save_portfolio_snapshot(self.portfolio)
 
@@ -1865,6 +1999,13 @@ class TradingBot:
         """
         Один проход time checker'а: найти позиции старше max_hold_min с PnL > 0 и закрыть.
         Вызывается под self._cycle_lock.
+
+        После закрытия — если хотя бы одна позиция закрылась — запускается тот
+        же мини-replace, что и в risk watcher'е (screener + LLM two-pass +
+        amplitude_score → открыть ОДНУ новую позицию на освободившийся кэш).
+        Новая позиция получает watcher_replace_immunity_minutes иммунитета от
+        ближайшего основного rebalance (но risk watcher / следующий time-checker
+        её всё равно могут закрыть по своим правилам — у них своя работа).
         """
         tickers = [p.ticker for p in self.portfolio.positions]
         if not tickers:
@@ -1874,7 +2015,7 @@ class TradingBot:
         if not current_prices:
             return
 
-        closed_any = False
+        closed_tickers: list[str] = []
         for pos in list(self.portfolio.positions):
             age_min = self._get_position_age_minutes(pos.ticker)
             if age_min is None:
@@ -1921,7 +2062,7 @@ class TradingBot:
                 )
                 if trade:
                     self._drop_entry_time(pos.ticker)
-                    closed_any = True
+                    closed_tickers.append(pos.ticker)
                     logger.info(
                         "TIME CHECKER closed %s %s pnl=+%.2f%%",
                         pos.ticker, side, pnl_pct,
@@ -1937,10 +2078,34 @@ class TradingBot:
                     "TIME CHECKER: error closing %s: %s", pos.ticker, exc, exc_info=True
                 )
 
-        if closed_any:
-            await self._refresh_local_positions_from_broker()
-            self.portfolio.timestamp = datetime.now(tz=TZ)
-            self.db.save_portfolio_snapshot(self.portfolio)
+        if not closed_tickers:
+            return
+
+        # Сразу выровнять локальный портфель и сохранить snapshot — чтобы
+        # mini-replace ниже видел уже актуальный allocatable cash у брокера.
+        await self._refresh_local_positions_from_broker()
+        self.portfolio.timestamp = datetime.now(tz=TZ)
+        self.db.save_portfolio_snapshot(self.portfolio)
+
+        # Mini-replace (тот же, что использует risk watcher).
+        if self._is_past_final_liquidation():
+            logger.info(
+                "TIME CHECKER: дедлайн final_liquidation_at — replace отменён"
+            )
+            return
+        logger.info(
+            "TIME CHECKER: запускаем mini-replace после закрытия %s — "
+            "screener + LLM two-pass + amplitude_score, открываем 1 актив",
+            closed_tickers,
+        )
+        try:
+            await self._run_replacement_for_freed_cash(
+                exclude_tickers=set(closed_tickers)
+            )
+        except Exception as exc:
+            logger.error(
+                "TIME CHECKER mini-replace error: %s", exc, exc_info=True
+            )
 
     # ------------------------------------------------------------------
 

@@ -379,6 +379,190 @@ class ArenagoBroker(BaseBroker):
             )
         return self._client
     
+    async def _close_sublot_tail(
+        self,
+        *,
+        ticker: str,
+        side: OrderSide,
+        tail: int,
+        lot_size: int,
+        order_id: str,
+    ) -> OrderResult:
+        """
+        Закрыть «суб-лотовый» хвост (остаток < lot_size) через серию стратегий.
+
+        Зачем: разные кабинеты ArenaGo по-разному трактуют поле ``quantity``
+        (как лоты или как штуки). Одна стратегия может не сработать (broker
+        отклонит «лот, который больше остатка» ИЛИ откажется работать со
+        штучным размером). Поэтому пробуем ПОСЛЕДОВАТЕЛЬНО:
+
+          1) ``quantity=1`` в LOTS-режиме — просим брокера «закрыть 1 лот».
+             Лояльные песочницы продают то, что есть в наличии (tail штук),
+             даже если 1 лот больше остатка.
+          2) ``quantity=tail`` в SHARES-режиме — отправляем штуки явно.
+
+        Возвращаем первый FILLED результат. Если все стратегии отклонены —
+        возвращаем последний REJECTED с диагностикой. Это гарантирует, что
+        хвост ЛЮБОГО размера будет сделан попыткой закрытия (а не молча
+        проигнорирован).
+        """
+        direction = "B" if side == OrderSide.BUY else "S"
+        last_result: Optional[OrderResult] = None
+        # (label, payload_quantity, payload_quantity_in_lots)
+        strategies: list[tuple[str, int, bool]] = [
+            ("1lot_in_lots", 1, True),
+            ("tail_in_shares", tail, False),
+        ]
+
+        for label, payload_qty, in_lots in strategies:
+            payload = {
+                "direction": direction,
+                "secid": ticker,
+                "quantity": payload_qty,
+                "bot": self.portfolio_name,
+            }
+            try:
+                client = await self._get_client()
+                response = await client.post("/api/submit_order", json=payload)
+                data = response.json()
+
+                if isinstance(data, dict) and "error" in data:
+                    err_msg = data["error"]
+                    logger.warning(
+                        f"[ARENAGO] {ticker} tail close strategy={label} "
+                        f"(qty={payload_qty} {'lots' if in_lots else 'sh'}) "
+                        f"rejected: {err_msg}"
+                    )
+                    last_result = OrderResult(
+                        order_id=order_id,
+                        ticker=ticker,
+                        side=side,
+                        requested_shares=tail,
+                        filled_shares=0,
+                        average_price=Decimal("0"),
+                        commission=Decimal("0"),
+                        status=OrderStatus.REJECTED,
+                        timestamp=datetime.now(tz=TZ),
+                        message=f"Tail strategy {label} rejected: {err_msg}",
+                    )
+                    continue
+
+                if isinstance(data, dict) and data.get("success"):
+                    price = Decimal(str(data.get("price", 0)))
+                    order_value = Decimal(str(data.get("order_value", 0)))
+                    remaining_cash = Decimal(str(data.get("remaining_cash", 0)))
+                    filled_qty_raw = int(data.get("quantity", 0))
+
+                    if price > 0 and order_value > 0:
+                        filled_shares = int(
+                            (order_value / price).to_integral_value(
+                                rounding=ROUND_DOWN
+                            )
+                        )
+                    elif filled_qty_raw > 0:
+                        filled_shares = (
+                            filled_qty_raw * lot_size if in_lots else filled_qty_raw
+                        )
+                    else:
+                        filled_shares = 0
+
+                    # Кэп по реальному размеру хвоста: брокер не мог продать
+                    # больше, чем у нас было.
+                    filled_shares = min(filled_shares, tail)
+                    commission = order_value * self.commission_rate
+
+                    logger.info(
+                        f"[ARENAGO] tail-close OK {ticker} strategy={label} "
+                        f"filled {filled_shares} sh of {tail} @ {price:.2f} "
+                        f"(value {order_value:.2f}, remaining {remaining_cash:.2f})"
+                    )
+
+                    return OrderResult(
+                        order_id=order_id,
+                        ticker=ticker,
+                        side=side,
+                        requested_shares=tail,
+                        filled_shares=filled_shares,
+                        average_price=price,
+                        commission=commission.quantize(Decimal("0.01")),
+                        status=OrderStatus.FILLED,
+                        timestamp=datetime.now(tz=TZ),
+                        message=(
+                            f"Tail close strategy={label}: "
+                            f"{data.get('message', 'OK')}"
+                        ),
+                        remaining_cash=remaining_cash,
+                    )
+
+                # Непонятный формат ответа — пробуем следующую стратегию.
+                logger.warning(
+                    f"[ARENAGO] {ticker} tail close strategy={label} "
+                    f"unexpected response: {data}"
+                )
+                last_result = OrderResult(
+                    order_id=order_id,
+                    ticker=ticker,
+                    side=side,
+                    requested_shares=tail,
+                    filled_shares=0,
+                    average_price=Decimal("0"),
+                    commission=Decimal("0"),
+                    status=OrderStatus.REJECTED,
+                    timestamp=datetime.now(tz=TZ),
+                    message=f"Tail strategy {label}: unexpected response {data}",
+                )
+            except httpx.HTTPError as e:
+                logger.error(
+                    f"[ARENAGO] tail close strategy={label} HTTP error: {e}"
+                )
+                last_result = OrderResult(
+                    order_id=order_id,
+                    ticker=ticker,
+                    side=side,
+                    requested_shares=tail,
+                    filled_shares=0,
+                    average_price=Decimal("0"),
+                    commission=Decimal("0"),
+                    status=OrderStatus.REJECTED,
+                    timestamp=datetime.now(tz=TZ),
+                    message=f"Tail HTTP error: {e}",
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.error(
+                    f"[ARENAGO] tail close strategy={label} error: {e}"
+                )
+                last_result = OrderResult(
+                    order_id=order_id,
+                    ticker=ticker,
+                    side=side,
+                    requested_shares=tail,
+                    filled_shares=0,
+                    average_price=Decimal("0"),
+                    commission=Decimal("0"),
+                    status=OrderStatus.REJECTED,
+                    timestamp=datetime.now(tz=TZ),
+                    message=f"Tail error: {e}",
+                )
+
+        if last_result is None:
+            last_result = OrderResult(
+                order_id=order_id,
+                ticker=ticker,
+                side=side,
+                requested_shares=tail,
+                filled_shares=0,
+                average_price=Decimal("0"),
+                commission=Decimal("0"),
+                status=OrderStatus.REJECTED,
+                timestamp=datetime.now(tz=TZ),
+                message="Tail close: no strategy attempted",
+            )
+        logger.warning(
+            f"[ARENAGO] tail close {ticker}: ВСЕ стратегии исчерпаны, "
+            f"остаток {tail} sh не закрыт — последний статус: {last_result.message}"
+        )
+        return last_result
+
     async def place_market_order(
         self,
         ticker: str,
@@ -394,11 +578,15 @@ class ArenagoBroker(BaseBroker):
 
         Поле ``quantity`` в payload: по умолчанию **лоты** (см. ``ARENAGO_SUBMIT_QUANTITY_IN_LOTS``).
         Параметр ``shares`` у метода всегда в **акциях**; при открытии — кратность лоту вниз.
-        При закрытии — **не больше** фактической позиции: сначала целые лоты вниз (хвост —
-        следующей заявкой в ``close_position`` / раунде flatten); хвост меньше лота уходит в API
-        как ``quantity`` в **штуках** (см. предупреждение в логе), иначе при ceil до лота
-        запрашивалось бы больше акций, чем есть (напр. 117 → 12 лотов = 120), и сделка могла
-        отклоняться или не дожиматься.
+        При закрытии:
+          * Если позиция кратна лоту (или больше) — шлём целые лоты вниз; хвост
+            (если есть, < лота) уходит следующей заявкой.
+          * Если на входе ТОЛЬКО суб-лотовый хвост (lots_floor=0, tail>0) — заявка
+            идёт через ``_close_sublot_tail`` с несколькими стратегиями отправки
+            (1 лот в lots-mode → tail в shares-mode), чтобы хвосты любого размера
+            гарантированно сходили в брокер. Это нужно, потому что у разных
+            кабинетов ArenaGo поле ``quantity`` может трактоваться как лоты или
+            как штуки, и одна стратегия не покрывает все случаи.
         """
         self._order_counter += 1
         order_id = f"ARENA-{self._order_counter:08d}"
@@ -437,16 +625,16 @@ class ArenagoBroker(BaseBroker):
                         f"({quantity_lots} lots × {lot_size}); tail {tail} sh on next leg"
                     )
             elif tail > 0:
-                quantity_lots = 0
-                shares = tail
-                if self._submit_quantity_in_lots:
-                    logger.warning(
-                        f"[ARENAGO] {ticker} close: odd-lot tail {shares} sh "
-                        f"(< lot_size={lot_size}); sending quantity as SHARES. "
-                        "If the order is rejected or size is wrong, set "
-                        "ARENAGO_SUBMIT_QUANTITY_IN_LOTS=false for this bot."
-                    )
-                payload_quantity_in_lots = False
+                # Чистый суб-лотовый хвост: пробуем несколько стратегий
+                # отправки, чтобы продать остаток ЛЮБОГО размера и не оставлять
+                # «висящие» позиции в портфеле.
+                return await self._close_sublot_tail(
+                    ticker=ticker,
+                    side=side,
+                    tail=tail,
+                    lot_size=lot_size,
+                    order_id=order_id,
+                )
             else:
                 return OrderResult(
                     order_id=order_id,

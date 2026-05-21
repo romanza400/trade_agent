@@ -392,9 +392,19 @@ class ExecutionAgent:
         """
         Close an existing position (long via SELL, short via BUY-to-cover).
 
-        По умолчанию — несколько попыток по факту остатка на брокере.
-        Для cycle-flatten в ``main`` задаётся ``max_close_legs`` > 1: иначе после клипа
-        по лотам хвост (< лота) не продаётся в том же проходе (Arenago: две заявки подряд).
+        Алгоритм:
+          1. Несколько leg-заявок по факту остатка на брокере. Каждая заявка
+             идёт через MARGIN-RETRY (уменьшение размера вдвое при отказе по
+             обеспечению).
+          2. Если после ``max_close_legs`` остаток всё равно > 0 — делается
+             отдельная финальная попытка через ``_close_sublot_tail`` в
+             ArenagoBroker (или через стандартный close-shot для PaperBroker).
+             Это нужно, потому что суб-лотовый хвост на некоторых кабинетах
+             ArenaGo требует другой стратегии отправки (1 лот в lots-mode
+             вместо штук в shares-mode), и две попытки покрывают оба варианта.
+          3. На выходе логируется итоговый статус: если у брокера всё ещё
+             осталась позиция > 0 — печатается ERROR с deatil'ями для
+             ручного разбирательства; иначе INFO о полном закрытии.
         """
         ticker = position.ticker
         close_action: Optional[DecisionAction] = None
@@ -472,6 +482,120 @@ class ExecutionAgent:
 
             if leg_pause_seconds > 0:
                 await asyncio.sleep(leg_pause_seconds)
+
+        # --- Финальная проверка полноты закрытия --------------------------
+        # После leg-loop'а у брокера НИЧЕГО не должно остаться. Если осталось —
+        # это диагностический сигнал: на ArenaGo хвост < lot_size мог уйти
+        # как ОТКАЗ из-за интерпретации quantity. Делаем одну прицельную
+        # попытку через _close_sublot_tail (для ArenagoBroker) с обеими
+        # стратегиями отправки. Для PaperBroker — обычный close-shot.
+        try:
+            final_snap = await self._broker.get_positions()
+            final_qty = int(final_snap.get(ticker, 0))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"close_position {ticker}: не удалось получить финальный snapshot: {exc}"
+            )
+            final_qty = 0
+
+        if final_qty != 0:
+            residue = abs(final_qty)
+            side_final = OrderSide.SELL if final_qty > 0 else OrderSide.BUY
+            close_action = (
+                DecisionAction.SELL if side_final == OrderSide.SELL else DecisionAction.BUY
+            )
+            logger.warning(
+                f"close_position {ticker}: после {max_close_legs} ног остался "
+                f"residue={residue} sh — финальная попытка через tail-стратегии"
+            )
+
+            # Для ArenagoBroker есть прицельный _close_sublot_tail с обеими
+            # стратегиями. Для PaperBroker — обычный place_market_order.
+            tail_close = getattr(self._broker, "_close_sublot_tail", None)
+            try:
+                if callable(tail_close):
+                    lot_size = await self._broker.get_lot_size(ticker)
+                    self._broker._order_counter += 1  # type: ignore[attr-defined]
+                    tail_order_id = (
+                        f"ARENA-{self._broker._order_counter:08d}"  # type: ignore[attr-defined]
+                    )
+                    final_result = await tail_close(
+                        ticker=ticker,
+                        side=side_final,
+                        tail=residue,
+                        lot_size=max(1, int(lot_size or 1)),
+                        order_id=tail_order_id,
+                    )
+                else:
+                    final_result = await self._broker.place_market_order(
+                        ticker=ticker,
+                        side=side_final,
+                        shares=residue,
+                        closing_position=True,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    f"close_position {ticker}: финальная tail-попытка упала с "
+                    f"исключением: {exc}",
+                    exc_info=True,
+                )
+                final_result = None
+
+            if (
+                final_result is not None
+                and final_result.is_filled
+                and final_result.filled_shares > 0
+            ):
+                entry_value = position.entry_price * Decimal(final_result.filled_shares)
+                exit_value = (
+                    final_result.average_price * Decimal(final_result.filled_shares)
+                )
+                entry_commission = self.risk_manager.calculate_commission(entry_value)
+                total_commission = entry_commission + final_result.commission
+                if final_qty > 0:
+                    realized_pnl = (exit_value - entry_value) - total_commission
+                else:
+                    realized_pnl = (entry_value - exit_value) - total_commission
+                trade = Trade(
+                    ticker=ticker,
+                    action=close_action,
+                    shares=final_result.filled_shares,
+                    price=final_result.average_price,
+                    timestamp=final_result.timestamp,
+                    status=TradeStatus.CLOSED,
+                    commission=final_result.commission,
+                    order_id=final_result.order_id,
+                    exit_price=final_result.average_price,
+                    exit_time=final_result.timestamp,
+                    realized_pnl=realized_pnl,
+                    exit_reason=f"{reason}+tail-flush",
+                )
+                trade.id = self.db.save_trade(trade)
+                last_trade = trade
+                logger.info(
+                    f"CLOSED TAIL: {ticker} x{final_result.filled_shares} "
+                    f"@ {final_result.average_price} (reason: {reason})"
+                )
+
+            # Контрольный пересчёт после tail-попытки.
+            try:
+                after_final = await self._broker.get_positions()
+                still = int(after_final.get(ticker, 0))
+            except Exception:
+                still = final_qty
+            if still != 0:
+                logger.error(
+                    f"CLOSE INCOMPLETE: {ticker} остался хвост {still} sh у "
+                    f"брокера после всех попыток (reason: {reason}). Это может "
+                    f"быть несоответствие ARENAGO_POSITIONS_IN_LOTS / "
+                    f"ARENAGO_SUBMIT_QUANTITY_IN_LOTS — проверьте логи stratagy и "
+                    f"состояние UI ArenaGo. Watcher'ы будут пытаться снова."
+                )
+            else:
+                logger.info(
+                    f"CLOSE COMPLETE after tail-flush: {ticker} брокер показал 0 "
+                    f"(reason: {reason})"
+                )
 
         if last_trade is not None:
             logger.info(

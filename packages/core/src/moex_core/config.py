@@ -136,6 +136,16 @@ class ScheduleSettings(BaseSettings):
     # NOTE: hold считается календарно, без учёта закрытых рынков (упрощение).
     rebalance_skip_fresh_positions_minutes: int = 0
 
+    # Расширенный иммунитет для позиций, открытых через mini-replace
+    # (risk watcher или time checker после фиксации/закрытия).
+    # Эти позиции защищены от закрытия ОСНОВНЫМ rebalance в течение
+    # watcher_replace_immunity_minutes минут после открытия.
+    # Time checker и risk watcher НЕ учитывают этот иммунитет —
+    # у них своя работа (TP/SL и возрастная фиксация прибыли).
+    # Реестр живёт в TradingBot._watcher_replace_until.
+    # 0 = иммунитет отключён (стандартное поведение).
+    watcher_replace_immunity_minutes: int = 1440  # 24 часа
+
     # ---- Time Checker (возрастная фиксация прибыли) ----
     # Отдельный параллельный цикл (не связан с risk watcher'ом). Каждые
     # time_checker_interval_seconds проходит по позициям и закрывает те,
