@@ -18,7 +18,7 @@ from moex_core import (
     UniverseCandidate,
     get_settings,
 )
-from moex_signals import compute_price_dynamics
+from moex_signals import compute_price_dynamics, compute_amplitude_score
 
 # Pass-2 review types are imported lazily inside the two-pass method to keep
 # the default import path free of news-agent dependencies (mirrors _get_news_agent).
@@ -564,6 +564,12 @@ class JudgeAgent:
             )
             signal = boosting_signals.get(candidate.ticker)
             proba_up = float(signal.proba_up) if signal else 0.5
+
+            # Compute amplitude_score from price_dynamics for Pass 2
+            amp_score = None
+            if price_dynamics and candidate.ticker in price_dynamics:
+                amp_score = compute_amplitude_score(price_dynamics[candidate.ticker])
+
             review_items.append(
                 UniverseReviewItem(
                     ticker=candidate.ticker,
@@ -574,6 +580,7 @@ class JudgeAgent:
                     pass1_confidence=int(news_decision.confidence),
                     pass1_summary=news_decision.summary or "",
                     pass1_risk_flags=list(news_decision.risk_flags or []),
+                    amplitude_score=amp_score,
                 )
             )
 

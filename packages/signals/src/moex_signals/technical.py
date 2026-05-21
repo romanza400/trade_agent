@@ -305,3 +305,43 @@ def compute_price_dynamics(df: pd.DataFrame) -> dict[str, float | None]:
     }
 
 
+def compute_amplitude_score(price_dynamics: dict[str, float | None]) -> float | None:
+    """
+    Aggregate price_dynamics into a single amplitude score in [0, 1].
+
+    The score combines weekly range, daily amplitude, and trend quality into
+    one number that tells "how tradeable / how much this asset moves".
+
+    Interpretation:
+        0.00–0.20  — sleeping / sideways (боковик, актив почти не двигается)
+        0.20–0.40  — low activity (слабое движение, мало потенциала за 1–2 дня)
+        0.40–0.60  — moderate (нормальное движение, базовый кандидат)
+        0.60–0.80  — active (хороший размах + выраженный тренд)
+        0.80–1.00  — very active (сильное направленное движение, лучшие кандидаты)
+
+    Returns None if any of the required fields are None (insufficient data).
+    """
+    range_5d = price_dynamics.get("range_pct_5d")
+    avg_daily = price_dynamics.get("avg_daily_range_pct")
+    trendiness = price_dynamics.get("trendiness")
+
+    if range_5d is None or avg_daily is None or trendiness is None:
+        return None
+
+    # Normalize each component to [0, 1]:
+    # range_pct_5d: typical good range is ~3-5%; cap at 6%
+    range_norm = min(1.0, float(range_5d) / 0.06)
+    # avg_daily_range_pct: typical good daily range is ~1.5-2.5%; cap at 3%
+    daily_norm = min(1.0, float(avg_daily) / 0.03)
+    # trendiness is already in [0, 1]
+    trend_norm = float(trendiness)
+
+    # Weighted combination:
+    # 40% weekly range (overall amplitude)
+    # 30% daily range (consistency of movement)
+    # 30% trendiness (quality — trend vs. chop)
+    raw_score = 0.40 * range_norm + 0.30 * daily_norm + 0.30 * trend_norm
+
+    return round(min(1.0, max(0.0, raw_score)), 3)
+
+
