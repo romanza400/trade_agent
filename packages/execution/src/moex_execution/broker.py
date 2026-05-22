@@ -363,6 +363,27 @@ class ArenagoBroker(BaseBroker):
         # Если у вашего кабинета иначе — ARENAGO_SUBMIT_QUANTITY_IN_LOTS=false (шлём акции).
         _q = os.getenv("ARENAGO_SUBMIT_QUANTITY_IN_LOTS", "true").strip().lower()
         self._submit_quantity_in_lots = _q not in ("0", "false", "no", "off")
+
+        # ARENAGO_POSITIONS_IN_LOTS: если не задан явно — наследуем от
+        # _submit_quantity_in_lots. На одном кабинете /api/positions и
+        # /api/submit_order используют одни единицы (либо лоты, либо штуки).
+        # Рассогласование (submit в лотах + positions «как есть») приводило к
+        # 10× занижению qty в close_position: каждая нога съедала ~10% хвоста,
+        # после 25 ног оставался residue, который потом «случайно» добивался
+        # повторным срабатыванием risk_watcher по TP. Жёсткая связка убирает
+        # этот класс ошибок; явный override остаётся для атипичных кабинетов.
+        _p_env = os.getenv("ARENAGO_POSITIONS_IN_LOTS", "").strip().lower()
+        if _p_env in ("1", "true", "yes", "on"):
+            self._positions_in_lots = True
+        elif _p_env in ("0", "false", "no", "off"):
+            self._positions_in_lots = False
+        else:
+            self._positions_in_lots = self._submit_quantity_in_lots
+        logger.info(
+            "[ARENAGO] units: submit_in_lots=%s positions_in_lots=%s",
+            self._submit_quantity_in_lots,
+            self._positions_in_lots,
+        )
         
         logger.info(f"Arenago broker initialized for portfolio: {portfolio_name}. Token {self.token[:5]}...")
     
@@ -866,9 +887,7 @@ class ArenagoBroker(BaseBroker):
                                 f"[ARENAGO] Could not parse position qty for {ticker}: {raw_qty}"
                             )
                             continue
-                        if os.getenv(
-                            "ARENAGO_POSITIONS_IN_LOTS", ""
-                        ).strip().lower() in ("1", "true", "yes"):
+                        if self._positions_in_lots:
                             ls = await self.get_lot_size(ticker)
                             if ls > 1:
                                 qty *= ls
@@ -879,9 +898,7 @@ class ArenagoBroker(BaseBroker):
                 for key, value in data.items():
                     if key not in ("error", "success", "message"):
                         qty = int(value) if isinstance(value, (int, float)) else 0
-                        if os.getenv(
-                            "ARENAGO_POSITIONS_IN_LOTS", ""
-                        ).strip().lower() in ("1", "true", "yes"):
+                        if self._positions_in_lots:
                             ls = await self.get_lot_size(key)
                             if ls > 1:
                                 qty *= ls
@@ -917,9 +934,7 @@ class ArenagoBroker(BaseBroker):
                 )
                 return {}
 
-            in_lots = os.getenv(
-                "ARENAGO_POSITIONS_IN_LOTS", ""
-            ).strip().lower() in ("1", "true", "yes")
+            in_lots = self._positions_in_lots
 
             def _parse_avg(value) -> Optional[Decimal]:
                 if value is None:
