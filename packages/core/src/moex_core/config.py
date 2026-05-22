@@ -13,6 +13,7 @@ class TradingSettings(BaseSettings):
     """Trading-related settings."""
     total_capital: Decimal = Decimal("1000000")
     position_size: Decimal = Decimal("100000")
+    max_position_size: Decimal = Decimal("370000")  # Hard cap per single asset in RUB
     max_positions: int = 10
     commission_rate: Decimal = Decimal("0.0005")  # 0.05% per side
     
@@ -135,6 +136,36 @@ class ScheduleSettings(BaseSettings):
     # 0 = старое поведение (флэтить всё подряд).
     # NOTE: hold считается календарно, без учёта закрытых рынков (упрощение).
     rebalance_skip_fresh_positions_minutes: int = 0
+
+    # Расширенный иммунитет для позиций, открытых через mini-replace
+    # (risk watcher или time checker после фиксации/закрытия).
+    # Эти позиции защищены от закрытия ОСНОВНЫМ rebalance в течение
+    # watcher_replace_immunity_minutes минут после открытия.
+    # Time checker и risk watcher НЕ учитывают этот иммунитет —
+    # у них своя работа (TP/SL и возрастная фиксация прибыли).
+    # Реестр живёт в TradingBot._watcher_replace_until.
+    # 0 = иммунитет отключён (стандартное поведение).
+    watcher_replace_immunity_minutes: int = 1440  # 24 часа
+
+    # ---- Time Checker (возрастная фиксация прибыли) ----
+    # Отдельный параллельный цикл (не связан с risk watcher'ом). Каждые
+    # time_checker_interval_seconds проходит по позициям и закрывает те,
+    # которые:
+    #   a) старше time_checker_max_hold_minutes минут (по реестру entry_time);
+    #   b) находятся в плюсе (PnL > 0).
+    # Смысл: позиция живёт достаточно долго → пусть фиксирует прибыль, даже
+    # если она не дотянула до TP%. Если PnL ≤ 0 — не трогаем, ждём или SL.
+    time_checker_enabled: bool = True
+    time_checker_interval_seconds: int = 3600  # 1 час
+    time_checker_max_hold_minutes: int = 330   # ~5.5 часов
+
+    # ---- Graceful Shutdown (закрытие позиций по SIGTERM) ----
+    # Когда контейнер получает SIGTERM (docker stop / k8s preStop), бот:
+    #   1) request_shutdown() → _shutdown_event.set()
+    #   2) в shutdown() закрывает ВСЕ открытые позиции у брокера (graceful_shutdown_close_positions=true)
+    #   3) завершается.
+    # Если false — при SIGTERM позиции остаются у брокера (старое поведение).
+    graceful_shutdown_close_positions: bool = True
 
 
 class DataSettings(BaseSettings):

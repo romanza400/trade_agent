@@ -13,6 +13,11 @@ services:
       - CONFIG_PATH=/app/config/settings.yaml
       - TZ=Europe/Moscow
       - PYTHONUNBUFFERED=1
+      # ArenaGo /api/positions возвращает qty в лотах, как и /api/submit_order.
+      # Жёстко включаем обе конверсии в одинаковом режиме, иначе close_position
+      # видит позицию в 10× меньше реальной и оставляет residue (см. broker.py).
+      - ARENAGO_SUBMIT_QUANTITY_IN_LOTS=true
+      - ARENAGO_POSITIONS_IN_LOTS=true
     
     # Persistent storage
     volumes:

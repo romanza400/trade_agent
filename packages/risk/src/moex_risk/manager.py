@@ -154,6 +154,15 @@ class RiskManager:
                 reason=f"Too many correlated positions ({correlated_count})"
             )
         
+        # Apply hard cap: no more than max_position_size per single asset
+        max_pos = self.settings.trading.max_position_size
+        if position_size > max_pos:
+            logger.info(
+                f"Position size {position_size} exceeds max_position_size {max_pos} "
+                f"for {ticker}, capping."
+            )
+            position_size = max_pos
+
         # Calculate position size
         shares = self._calculate_shares(position_size, current_price, lot_size)
         if shares == 0:

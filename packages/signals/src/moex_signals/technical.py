@@ -221,3 +221,127 @@ class TechnicalAnalyzer:
             "ratio": current / avg_20d if avg_20d > 0 else 1.0,
         }
 
+
+def compute_price_dynamics(df: pd.DataFrame) -> dict[str, float | None]:
+    """
+    Compute price dynamics metrics from OHLCV candles.
+
+    If input candles are intraday (detected by multiple rows per calendar day),
+    they are first resampled to daily bars (open=first, high=max, low=min, close=last).
+
+    Requires at least 11 daily bars to produce values; otherwise returns all None.
+
+    Returns dict with keys:
+        range_pct_5d, signed_return_5d, avg_daily_range_pct, trendiness
+    """
+    none_result: dict[str, float | None] = {
+        "range_pct_5d": None,
+        "signed_return_5d": None,
+        "avg_daily_range_pct": None,
+        "trendiness": None,
+    }
+
+    if df.empty or len(df) < 2:
+        return none_result
+
+    work = df.copy()
+
+    # Ensure timestamp column exists and is datetime
+    if "timestamp" in work.columns:
+        work["timestamp"] = pd.to_datetime(work["timestamp"])
+        work = work.set_index("timestamp")
+    elif not isinstance(work.index, pd.DatetimeIndex):
+        return none_result
+
+    # Detect intraday data: if multiple rows share the same calendar date, resample
+    dates_series = work.index.normalize()
+    if dates_series.nunique() < len(work):
+        # Intraday → aggregate to daily
+        work = work.resample("1D").agg({
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+        }).dropna(subset=["close"])
+
+    if len(work) < 11:
+        return none_result
+
+    # Ensure float types
+    high = work["high"].astype(float)
+    low = work["low"].astype(float)
+    close = work["close"].astype(float)
+
+    close_today = float(close.iloc[-1])
+    if close_today <= 0:
+        return none_result
+
+    # 1) range_pct_5d
+    max_high_5d = float(high.iloc[-5:].max())
+    min_low_5d = float(low.iloc[-5:].min())
+    range_pct_5d = (max_high_5d - min_low_5d) / close_today
+
+    # 2) signed_return_5d
+    close_5d_ago = float(close.iloc[-6])  # 5 trading days ago (index -6 gives close 5 days back)
+    if close_5d_ago <= 0:
+        return none_result
+    signed_return_5d = (close_today - close_5d_ago) / close_5d_ago
+
+    # 3) avg_daily_range_pct (average over last 10 days)
+    daily_range = (high - low) / close
+    avg_daily_range_pct = float(daily_range.iloc[-10:].mean())
+
+    # 4) trendiness
+    if range_pct_5d > 0:
+        trendiness = abs(signed_return_5d) / range_pct_5d
+    else:
+        trendiness = 0.0
+
+    return {
+        "range_pct_5d": round(range_pct_5d, 6),
+        "signed_return_5d": round(signed_return_5d, 6),
+        "avg_daily_range_pct": round(avg_daily_range_pct, 6),
+        "trendiness": round(min(trendiness, 1.0), 6),
+    }
+
+
+def compute_amplitude_score(price_dynamics: dict[str, float | None]) -> float | None:
+    """
+    Aggregate price_dynamics into a single amplitude score in [0, 1].
+
+    The score combines weekly range, daily amplitude, and trend quality into
+    one number that tells "how tradeable / how much this asset moves".
+
+    Interpretation:
+        0.00–0.20  — sleeping / sideways (боковик, актив почти не двигается)
+        0.20–0.40  — low activity (слабое движение, мало потенциала за 1–2 дня)
+        0.40–0.60  — moderate (нормальное движение, базовый кандидат)
+        0.60–0.80  — active (хороший размах + выраженный тренд)
+        0.80–1.00  — very active (сильное направленное движение, лучшие кандидаты)
+
+    Returns None if any of the required fields are None (insufficient data).
+    """
+    range_5d = price_dynamics.get("range_pct_5d")
+    avg_daily = price_dynamics.get("avg_daily_range_pct")
+    trendiness = price_dynamics.get("trendiness")
+
+    if range_5d is None or avg_daily is None or trendiness is None:
+        return None
+
+    # Normalize each component to [0, 1]:
+    # range_pct_5d: typical good range is ~3-5%; cap at 6%
+    range_norm = min(1.0, float(range_5d) / 0.06)
+    # avg_daily_range_pct: typical good daily range is ~1.5-2.5%; cap at 3%
+    daily_norm = min(1.0, float(avg_daily) / 0.03)
+    # trendiness is already in [0, 1]
+    trend_norm = float(trendiness)
+
+    # Weighted combination:
+    # 40% weekly range (overall amplitude)
+    # 30% daily range (consistency of movement)
+    # 30% trendiness (quality — trend vs. chop)
+    raw_score = 0.40 * range_norm + 0.30 * daily_norm + 0.30 * trend_norm
+
+    return round(min(1.0, max(0.0, raw_score)), 3)
+
+
