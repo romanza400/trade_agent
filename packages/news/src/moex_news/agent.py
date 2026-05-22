@@ -619,7 +619,7 @@ class NewsAgent:
         if not key:
             raise RuntimeError("POLZA_API_KEY not set")
         self.api_key = key
-        logger.info(f"POLZA_API_KEY initialized for news agent {self.api_key[:5]}...")
+        logger.info(f"POLZA_API_KEY initialized for news agent {self.api_key[:9]}...")
         return key
 
     def decide(
