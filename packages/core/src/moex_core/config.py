@@ -13,6 +13,7 @@ class TradingSettings(BaseSettings):
     """Trading-related settings."""
     total_capital: Decimal = Decimal("1000000")
     position_size: Decimal = Decimal("100000")
+    max_position_size: Decimal = Decimal("370000")  # Hard cap per single asset in RUB
     max_positions: int = 10
     commission_rate: Decimal = Decimal("0.0005")  # 0.05% per side
     
