@@ -16,7 +16,7 @@ trading:
   total_capital: 1000000  # Total capital in RUB
   position_size: 100000   # Fixed position size per trade
   max_position_size: 370000  # Hard cap: max RUB to spend on a single asset
-  max_positions: 10       # Maximum concurrent positions
+  max_positions: 3        # Maximum concurrent positions
   commission_rate: 0.0005 # 0.05% per side
   
   # Exit parameters
@@ -90,9 +90,10 @@ schedule:
   # При одновременном выполнении (теоретический гэп) — приоритет TP.
   # Для шорта PnL симметричен: «прибыль» = цена упала, «убыток» = цена выросла.
   # После закрытия, если profit_watcher_replace_after_close=true, запускается
-  # мини-цикл (screener+LLM) и докупается ОДИН новый актив (не входящий в
-  # портфель и не только что закрытый) на освободившийся cash. Полный
-  # flatten остальных позиций НЕ выполняется.
+  # мини-цикл (screener+LLM) и докупаются новые активы до rebalance_top_n
+  # (не входящие в портфель и не только что закрытые). На одну новую ногу
+  # уходит не больше profit_watcher_replace_max_position_rub, чтобы cash не
+  # концентрировался в одном тикере. Полный flatten остальных позиций НЕ выполняется.
   # Watcher и основной rebalance координируются через общий asyncio.Lock —
   # никогда не работают параллельно.
   # Не работает: вне рыночного окна, после final_liquidation_at и в первые
@@ -102,6 +103,7 @@ schedule:
   profit_watcher_take_profit_pct: 1.2       # порог фиксации прибыли, % #ВАЖНО
   profit_watcher_min_hold_minutes: 1        # антишум TP: не дёргать только что открытые позиции
   profit_watcher_replace_after_close: true  # докупать ли замену через мини-цикл (для обоих триггеров)
+  profit_watcher_replace_max_position_rub: 350000  # максимум на одну новую ногу watcher'а
   profit_watcher_apply_to_shorts: true      # TP действует и на шорты (PnL симметрично)
 
   # Stop Loss — часть того же risk watcher'а.

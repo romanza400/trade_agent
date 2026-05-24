@@ -1793,9 +1793,10 @@ class TradingBot:
 
         Отличается от полного `_run_trading_cycle` тем, что:
           * НЕ выполняет flatten остальных открытых позиций;
-          * выбирает ОДИН лучший новый актив (не входящий в exclude_tickers
-            и не дублирующий уже открытые позиции);
-          * открывает его взвешенно на весь освободившийся allocatable cash.
+          * выбирает лучшие новые активы (не входящие в exclude_tickers
+            и не дублирующие уже открытые позиции) до лимита rebalance_top_n;
+          * распределяет освободившийся allocatable cash по оставшимся слотам,
+            но не больше profit_watcher_replace_max_position_rub на одну ногу.
 
         Использует тот же стек, что и основной цикл: screener → boosting →
         technical → LLM (judge.batch_decide_with_llm_two_pass) → _hybrid_score.
@@ -1811,9 +1812,33 @@ class TradingBot:
 
         open_tickers = {p.ticker for p in self.portfolio.positions}
         blocked = set(exclude_tickers) | open_tickers
+        target_positions = max(1, min(3, int(self.settings.schedule.rebalance_top_n)))
+        slots_to_fill = max(0, target_positions - len(open_tickers))
+        if slots_to_fill <= 0:
+            logger.info(
+                "PROFIT WATCHER replace: уже открыто %s/%s позиций — добор не нужен",
+                len(open_tickers), target_positions,
+            )
+            return
+
+        configured_cap = Decimal(
+            str(
+                getattr(
+                    self.settings.schedule,
+                    "profit_watcher_replace_max_position_rub",
+                    self.settings.trading.max_position_size,
+                )
+            )
+        )
+        hard_cap = Decimal(str(self.settings.trading.max_position_size))
+        single_position_cap = min(configured_cap, hard_cap) if hard_cap > 0 else configured_cap
+        if single_position_cap <= 0:
+            single_position_cap = allocatable
         logger.info(
-            "PROFIT WATCHER replace: ищем 1 новый актив (cash=%s, exclude=%s, open=%s)",
-            allocatable, sorted(exclude_tickers), sorted(open_tickers),
+            "PROFIT WATCHER replace: ищем до %s новых активов (cash=%s, cap_per_leg=%s, "
+            "exclude=%s, open=%s)",
+            slots_to_fill, allocatable, single_position_cap,
+            sorted(exclude_tickers), sorted(open_tickers),
         )
 
         candidates = await self.screener.screen()
@@ -1907,26 +1932,72 @@ class TradingBot:
             return
 
         ranked.sort(key=lambda item: item[0], reverse=True)
-        best_score, best_decision = ranked[0]
-        if best_score <= 0:
+        if ranked[0][0] <= 0:
             logger.warning(
                 "PROFIT WATCHER replace: лучший score=%.4f <= 0 "
                 "(LLM против бустинга) — замена отменена",
-                best_score,
+                ranked[0][0],
             )
             return
 
-        logger.info(
-            "PROFIT WATCHER replace: открываем %s action=%s score=%.4f cash=%s",
-            best_decision.ticker, best_decision.action.value, best_score, allocatable,
-        )
-        await self._open_weighted_position(best_decision, allocatable)
+        opened_count = 0
+        for score, decision in ranked:
+            if score <= 0:
+                break
+            if opened_count >= slots_to_fill:
+                break
+            if decision.ticker in blocked:
+                continue
+            if decision.action == DecisionAction.SELL and current_shorts >= max_shorts:
+                logger.info(
+                    "PROFIT WATCHER replace skip SHORT %s: лимит шортов %s/%s",
+                    decision.ticker, current_shorts, max_shorts,
+                )
+                continue
 
-        # Если позиция реально открылась (есть запись в реестре entry_time) —
-        # ставим расширенный иммунитет на 24 часа от закрытия ОСНОВНЫМ
-        # rebalance. Time checker и risk watcher этот иммунитет не учитывают.
-        if best_decision.ticker in self._position_entry_times:
-            self._mark_watcher_replace_immunity(best_decision.ticker)
+            slots_left = max(1, slots_to_fill - opened_count)
+            alloc_now = await self._get_rebalance_allocatable_cash()
+            if alloc_now <= 0:
+                logger.warning(
+                    "PROFIT WATCHER replace: allocatable cash исчерпан после %s/%s ног",
+                    opened_count, slots_to_fill,
+                )
+                break
+            target_rub = min(
+                single_position_cap,
+                (alloc_now / Decimal(slots_left)).quantize(Decimal("0.01")),
+            )
+            if target_rub <= 0:
+                break
+
+            logger.info(
+                "PROFIT WATCHER replace leg %s/%s: открываем %s action=%s "
+                "score=%.4f target_rub=%s (allocatable now=%s)",
+                opened_count + 1,
+                slots_to_fill,
+                decision.ticker,
+                decision.action.value,
+                score,
+                target_rub,
+                alloc_now,
+            )
+            await self._open_weighted_position(decision, target_rub)
+
+            # Если позиция реально открылась (есть запись в реестре entry_time) —
+            # ставим расширенный иммунитет на 24 часа от закрытия ОСНОВНЫМ
+            # rebalance. Time checker и risk watcher этот иммунитет не учитывают.
+            if decision.ticker in self._position_entry_times:
+                self._mark_watcher_replace_immunity(decision.ticker)
+                blocked.add(decision.ticker)
+                open_tickers.add(decision.ticker)
+                opened_count += 1
+                if decision.action == DecisionAction.SELL:
+                    current_shorts += 1
+
+        if opened_count == 0:
+            logger.warning(
+                "PROFIT WATCHER replace: не удалось открыть ни одной новой позиции"
+            )
 
         self.portfolio.timestamp = datetime.now(tz=TZ)
         self.db.save_portfolio_snapshot(self.portfolio)

@@ -14,7 +14,7 @@ class TradingSettings(BaseSettings):
     total_capital: Decimal = Decimal("1000000")
     position_size: Decimal = Decimal("100000")
     max_position_size: Decimal = Decimal("370000")  # Hard cap per single asset in RUB
-    max_positions: int = 10
+    max_positions: int = 3
     commission_rate: Decimal = Decimal("0.0005")  # 0.05% per side
     
     # Exit parameters
@@ -114,10 +114,11 @@ class ScheduleSettings(BaseSettings):
     profit_watcher_take_profit_pct: float = 1.57
     profit_watcher_min_hold_minutes: int = 10
     # После закрытия позиции (любой триггер — TP или SL): запустить мини-цикл
-    # (screener+LLM) и докупить ОДИН новый актив (не входящий в текущий
-    # портфель и не только что закрытый) на освободившийся allocatable cash.
+    # (screener+LLM) и добрать новые активы (не входящие в текущий
+    # портфель и не только что закрытые) до rebalance_top_n.
     # Полный flatten остальных позиций НЕ выполняется.
     profit_watcher_replace_after_close: bool = True
+    profit_watcher_replace_max_position_rub: Decimal = Decimal("350000")
     profit_watcher_apply_to_shorts: bool = True
 
     # Stop Loss — часть того же risk watcher'а (общий loop и интервал опроса).
