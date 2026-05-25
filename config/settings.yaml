@@ -167,6 +167,7 @@ news:
   llm_pass2_timeout_sec: 600    # отдельный большой timeout для тяжёлого pass-2 review
   pass2_top_n: 10               # pass-2 пересматривает только top-N pass-1 кандидатов
   pass2_market_news_enabled: true
+  pass2_market_news_model: "qwen/qwen3.5-27b"
   pass2_market_news_max_results: 5
   pass2_market_news_timeout_sec: 60
   pass2_market_news_query: "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"

@@ -705,6 +705,7 @@ class NewsAgent:
         timeout_sec: int = 230,
         pass2_timeout_sec: Optional[int] = None,
         pass2_market_news_enabled: bool = True,
+        pass2_market_news_model: str = "qwen/qwen3.5-27b",
         pass2_market_news_max_results: int = 5,
         pass2_market_news_timeout_sec: int = 60,
         pass2_market_news_query: str = (
@@ -724,6 +725,7 @@ class NewsAgent:
             timeout_sec: Request timeout
             pass2_timeout_sec: Dedicated timeout for portfolio review
             pass2_market_news_enabled: Whether to add web-search market summary to pass-2
+            pass2_market_news_model: LLM model used for web-search market summary
             pass2_market_news_max_results: Web-search result count for market summary
             pass2_market_news_timeout_sec: Market summary request timeout
             pass2_market_news_query: Search prompt for market summary
@@ -737,6 +739,7 @@ class NewsAgent:
         self.timeout_sec = timeout_sec
         self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
         self.pass2_market_news_enabled = pass2_market_news_enabled
+        self.pass2_market_news_model = pass2_market_news_model
         self.pass2_market_news_max_results = max(1, int(pass2_market_news_max_results))
         self.pass2_market_news_timeout_sec = max(10, int(pass2_market_news_timeout_sec))
         self.pass2_market_news_query = pass2_market_news_query
@@ -780,7 +783,7 @@ class NewsAgent:
         today = datetime.now(tz=TZ).strftime("%Y-%m-%d")
         search_prompt = f"{self.pass2_market_news_query} {today}"
         req_body = {
-            "model": self.model,
+            "model": self.pass2_market_news_model,
             "messages": [
                 {
                     "role": "system",
@@ -827,12 +830,20 @@ class NewsAgent:
             annotations = message.get("annotations") or []
             usage = raw.get("usage", {}) or {}
             if not content:
-                logger.warning("Pass-2 market web summary returned empty content")
+                logger.warning(
+                    "Pass-2 market web summary returned empty content: "
+                    "model=%s finish_reason=%s message_keys=%s annotations=%s",
+                    self.pass2_market_news_model,
+                    choice0.get("finish_reason"),
+                    sorted(message.keys()),
+                    len(annotations) if isinstance(annotations, list) else "?",
+                )
                 return ""
             summary = content[:1200]
             logger.info(
-                "Pass-2 market web summary fetched: chars=%s annotations=%s "
+                "Pass-2 market web summary fetched: model=%s chars=%s annotations=%s "
                 "tokens prompt=%s completion=%s total=%s preview=%r",
+                self.pass2_market_news_model,
                 len(summary),
                 len(annotations) if isinstance(annotations, list) else "?",
                 usage.get("prompt_tokens", "?"),

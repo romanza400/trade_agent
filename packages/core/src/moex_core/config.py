@@ -207,6 +207,7 @@ class NewsSettings(BaseSettings):
     llm_pass2_timeout_sec: int = 600
     pass2_top_n: int = 10
     pass2_market_news_enabled: bool = True
+    pass2_market_news_model: str = "qwen/qwen3.5-27b"
     pass2_market_news_max_results: int = 5
     pass2_market_news_timeout_sec: int = 60
     pass2_market_news_query: str = (
