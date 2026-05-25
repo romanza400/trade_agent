@@ -42,6 +42,7 @@ def _get_news_agent():
                 pass2_model=settings.news.pass2_model,
                 timeout_sec=settings.news.llm_timeout_sec,
                 pass2_timeout_sec=settings.news.llm_pass2_timeout_sec,
+                pass2_max_tokens=settings.news.pass2_max_tokens,
                 pass2_market_news_enabled=settings.news.pass2_market_news_enabled,
                 pass2_market_news_model=settings.news.pass2_market_news_model,
                 pass2_market_news_max_results=settings.news.pass2_market_news_max_results,

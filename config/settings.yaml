@@ -163,12 +163,13 @@ news:
   two_pass_enabled: true              # false = отключить pass-2 review_universe (оставить только pass-1)
   llm_base_url: "https://polza.ai/api/v1"
   llm_model: "deepseek/deepseek-v4-pro"
-  pass2_model: "deepseek/deepseek-v4-flash"
+  pass2_model: "qwen/qwen3.6-35b-a3b"
   llm_timeout_sec: 230
-  llm_pass2_timeout_sec: 600    # отдельный большой timeout для тяжёлого pass-2 review
+  llm_pass2_timeout_sec: 900    # увеличен timeout для тяжёлого pass-2 review
+  pass2_max_tokens: 8192        # увеличен общий бюджет output (reasoning + content)
   pass2_top_n: 10               # pass-2 пересматривает только top-N pass-1 кандидатов
   pass2_market_news_enabled: true
-  pass2_market_news_model: "qwen/qwen3.5-27b"
+  pass2_market_news_model: "qwen/qwen3.6-35b-a3b"
   pass2_market_news_max_results: 5
   pass2_market_news_timeout_sec: 180
   pass2_market_news_query: "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"

@@ -691,7 +691,7 @@ class NewsAgent:
 
     Uses news and boosting model predictions to make trading decisions.
     """
-    PASS2_MAX_TOKENS = 5400
+    PASS2_MAX_TOKENS = 8192
     PASS2_SUMMARY_MAX_CHARS = 80
     PASS2_RISK_FLAGS_MAX_ITEMS = 2
     PASS2_RETRY_BACKOFF_SECONDS = (2.0, 4.0)
@@ -702,11 +702,12 @@ class NewsAgent:
         api_key: Optional[str] = None,
         base_url: str = "https://polza.ai/api/v1",
         model: str = "deepseek/deepseek-v4-pro",
-        pass2_model: str = "deepseek/deepseek-v4-flash",
+        pass2_model: str = "qwen/qwen3.6-35b-a3b",
         timeout_sec: int = 230,
         pass2_timeout_sec: Optional[int] = None,
+        pass2_max_tokens: int = 8192,
         pass2_market_news_enabled: bool = True,
-        pass2_market_news_model: str = "qwen/qwen3.5-27b",
+        pass2_market_news_model: str = "qwen/qwen3.6-35b-a3b",
         pass2_market_news_max_results: int = 5,
         pass2_market_news_timeout_sec: int = 60,
         pass2_market_news_query: str = (
@@ -726,6 +727,7 @@ class NewsAgent:
             pass2_model: Model identifier for portfolio review
             timeout_sec: Request timeout
             pass2_timeout_sec: Dedicated timeout for portfolio review
+            pass2_max_tokens: Max output budget for pass-2 (reasoning + content)
             pass2_market_news_enabled: Whether to add web-search market summary to pass-2
             pass2_market_news_model: LLM model used for web-search market summary
             pass2_market_news_max_results: Web-search result count for market summary
@@ -741,6 +743,7 @@ class NewsAgent:
         self.pass2_model = pass2_model
         self.timeout_sec = timeout_sec
         self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
+        self.pass2_max_tokens = max(512, int(pass2_max_tokens))
         self.pass2_market_news_enabled = pass2_market_news_enabled
         self.pass2_market_news_model = pass2_market_news_model
         self.pass2_market_news_max_results = max(1, int(pass2_market_news_max_results))
@@ -1084,14 +1087,17 @@ class NewsAgent:
                 },
             ],
             "temperature": 0.2,
-            "max_tokens": self.PASS2_MAX_TOKENS,
+            "max_tokens": self.pass2_max_tokens,
             "response_format": {"type": "json_object"},
         }
 
         logger.info(
-            "Requesting Pass-2 portfolio review for %s tickers (model=%s)",
+            "Requesting Pass-2 portfolio review for %s tickers "
+            "(model=%s max_tokens=%s timeout=%ss)",
             len(items),
             self.pass2_model,
+            self.pass2_max_tokens,
+            self.pass2_timeout_sec,
         )
         endpoint = f"{self.base_url.rstrip('/')}/chat/completions"
         raw: Optional[dict[str, Any]] = None

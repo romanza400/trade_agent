@@ -203,12 +203,13 @@ class NewsSettings(BaseSettings):
     two_pass_enabled: bool = True
     llm_base_url: str = "https://polza.ai/api/v1"
     llm_model: str = "deepseek/deepseek-v4-pro"
-    pass2_model: str = "deepseek/deepseek-v4-flash"
+    pass2_model: str = "qwen/qwen3.6-35b-a3b"
     llm_timeout_sec: int = 230
-    llm_pass2_timeout_sec: int = 600
+    llm_pass2_timeout_sec: int = 900
+    pass2_max_tokens: int = 8192
     pass2_top_n: int = 10
     pass2_market_news_enabled: bool = True
-    pass2_market_news_model: str = "qwen/qwen3.5-27b"
+    pass2_market_news_model: str = "qwen/qwen3.6-35b-a3b"
     pass2_market_news_max_results: int = 5
     pass2_market_news_timeout_sec: int = 180
     pass2_market_news_query: str = (
