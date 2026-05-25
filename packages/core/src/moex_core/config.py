@@ -209,7 +209,7 @@ class NewsSettings(BaseSettings):
     pass2_market_news_enabled: bool = True
     pass2_market_news_model: str = "qwen/qwen3.5-27b"
     pass2_market_news_max_results: int = 5
-    pass2_market_news_timeout_sec: int = 60
+    pass2_market_news_timeout_sec: int = 180
     pass2_market_news_query: str = (
         "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"
     )

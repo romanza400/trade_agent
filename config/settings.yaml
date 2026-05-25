@@ -169,7 +169,7 @@ news:
   pass2_market_news_enabled: true
   pass2_market_news_model: "qwen/qwen3.5-27b"
   pass2_market_news_max_results: 5
-  pass2_market_news_timeout_sec: 60
+  pass2_market_news_timeout_sec: 180
   pass2_market_news_query: "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"
   news_days_back: 14           # Days of news to fetch
   news_limit: 30               # Max news items per ticker
