@@ -203,6 +203,7 @@ class NewsSettings(BaseSettings):
     two_pass_enabled: bool = True
     llm_base_url: str = "https://polza.ai/api/v1"
     llm_model: str = "deepseek/deepseek-v4-pro"
+    pass2_model: str = "deepseek/deepseek-v4-flash"
     llm_timeout_sec: int = 230
     llm_pass2_timeout_sec: int = 600
     pass2_top_n: int = 10

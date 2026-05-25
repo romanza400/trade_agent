@@ -702,6 +702,7 @@ class NewsAgent:
         api_key: Optional[str] = None,
         base_url: str = "https://polza.ai/api/v1",
         model: str = "deepseek/deepseek-v4-pro",
+        pass2_model: str = "deepseek/deepseek-v4-flash",
         timeout_sec: int = 230,
         pass2_timeout_sec: Optional[int] = None,
         pass2_market_news_enabled: bool = True,
@@ -722,6 +723,7 @@ class NewsAgent:
             api_key: LLM API key (default: from POLZA_API_KEY env var)
             base_url: LLM API base URL
             model: Model identifier
+            pass2_model: Model identifier for portfolio review
             timeout_sec: Request timeout
             pass2_timeout_sec: Dedicated timeout for portfolio review
             pass2_market_news_enabled: Whether to add web-search market summary to pass-2
@@ -736,6 +738,7 @@ class NewsAgent:
         self.api_key = api_key
         self.base_url = base_url
         self.model = model
+        self.pass2_model = pass2_model
         self.timeout_sec = timeout_sec
         self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
         self.pass2_market_news_enabled = pass2_market_news_enabled
@@ -1068,7 +1071,7 @@ class NewsAgent:
 
         api_key = self._get_api_key()
         req_body = {
-            "model": self.model,
+            "model": self.pass2_model,
             "messages": [
                 {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
                 {
@@ -1085,7 +1088,11 @@ class NewsAgent:
             "response_format": {"type": "json_object"},
         }
 
-        logger.info("Requesting Pass-2 portfolio review for %s tickers", len(items))
+        logger.info(
+            "Requesting Pass-2 portfolio review for %s tickers (model=%s)",
+            len(items),
+            self.pass2_model,
+        )
         endpoint = f"{self.base_url.rstrip('/')}/chat/completions"
         raw: Optional[dict[str, Any]] = None
         max_attempts = len(self.PASS2_RETRY_BACKOFF_SECONDS) + 1

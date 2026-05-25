@@ -39,6 +39,7 @@ def _get_news_agent():
             _news_agent = NewsAgent(
                 base_url=settings.news.llm_base_url,
                 model=settings.news.llm_model,
+                pass2_model=settings.news.pass2_model,
                 timeout_sec=settings.news.llm_timeout_sec,
                 pass2_timeout_sec=settings.news.llm_pass2_timeout_sec,
                 pass2_market_news_enabled=settings.news.pass2_market_news_enabled,
