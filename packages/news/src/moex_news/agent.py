@@ -707,6 +707,10 @@ class NewsAgent:
         timeout_sec: int = 230,
         pass2_timeout_sec: Optional[int] = None,
         pass2_max_tokens: int = 8192,
+        pass2_reasoning_enabled: bool = True,
+        pass2_reasoning_exclude: bool = True,
+        pass2_reasoning_effort: str = "low",
+        pass2_reasoning_max_tokens: int = 300,
         pass2_market_news_enabled: bool = True,
         pass2_market_news_model: str = "qwen/qwen3.6-35b-a3b",
         pass2_market_news_max_tokens: int = 3500,
@@ -731,6 +735,10 @@ class NewsAgent:
             timeout_sec: Request timeout
             pass2_timeout_sec: Dedicated timeout for portfolio review
             pass2_max_tokens: Max output budget for pass-2 (reasoning + content)
+            pass2_reasoning_enabled: Enable pass-2 reasoning mode
+            pass2_reasoning_exclude: Hide pass-2 reasoning from API response
+            pass2_reasoning_effort: pass-2 reasoning effort level
+            pass2_reasoning_max_tokens: Max token budget reserved for pass-2 reasoning
             pass2_market_news_enabled: Whether to add web-search market summary to pass-2
             pass2_market_news_model: LLM model used for web-search market summary
             pass2_market_news_max_tokens: Max output budget for market web summary
@@ -749,6 +757,10 @@ class NewsAgent:
         self.timeout_sec = timeout_sec
         self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
         self.pass2_max_tokens = max(512, int(pass2_max_tokens))
+        self.pass2_reasoning_enabled = bool(pass2_reasoning_enabled)
+        self.pass2_reasoning_exclude = bool(pass2_reasoning_exclude)
+        self.pass2_reasoning_effort = str(pass2_reasoning_effort).strip() or "low"
+        self.pass2_reasoning_max_tokens = max(0, int(pass2_reasoning_max_tokens))
         self.pass2_market_news_enabled = pass2_market_news_enabled
         self.pass2_market_news_model = pass2_market_news_model
         self.pass2_market_news_max_tokens = max(256, int(pass2_market_news_max_tokens))
@@ -1079,6 +1091,15 @@ class NewsAgent:
             review_payload["market_news_summary"] = market_news_summary
 
         api_key = self._get_api_key()
+        reasoning_payload: dict[str, Any] = {
+            "enabled": self.pass2_reasoning_enabled,
+            "exclude": self.pass2_reasoning_exclude,
+        }
+        # Polza API allows only one of reasoning.effort or reasoning.max_tokens.
+        if self.pass2_reasoning_max_tokens > 0:
+            reasoning_payload["max_tokens"] = self.pass2_reasoning_max_tokens
+        else:
+            reasoning_payload["effort"] = self.pass2_reasoning_effort
         req_body = {
             "model": self.pass2_model,
             "messages": [
@@ -1095,15 +1116,21 @@ class NewsAgent:
             "temperature": 0.2,
             "max_tokens": self.pass2_max_tokens,
             "response_format": {"type": "json_object"},
+            "reasoning": reasoning_payload,
         }
 
         logger.info(
             "Requesting Pass-2 portfolio review for %s tickers "
-            "(model=%s max_tokens=%s timeout=%ss)",
+            "(model=%s max_tokens=%s timeout=%ss reasoning_enabled=%s "
+            "reasoning_exclude=%s reasoning_effort=%s reasoning_max_tokens=%s)",
             len(items),
             self.pass2_model,
             self.pass2_max_tokens,
             self.pass2_timeout_sec,
+            self.pass2_reasoning_enabled,
+            self.pass2_reasoning_exclude,
+            self.pass2_reasoning_effort,
+            self.pass2_reasoning_max_tokens,
         )
         endpoint = f"{self.base_url.rstrip('/')}/chat/completions"
         raw: Optional[dict[str, Any]] = None

@@ -208,6 +208,10 @@ class NewsSettings(BaseSettings):
     llm_timeout_sec: int = 230
     llm_pass2_timeout_sec: int = 900
     pass2_max_tokens: int = 8192
+    pass2_reasoning_enabled: bool = True
+    pass2_reasoning_exclude: bool = True
+    pass2_reasoning_effort: str = "low"
+    pass2_reasoning_max_tokens: int = 300
     pass2_top_n: int = 10
     pass2_market_news_enabled: bool = True
     pass2_market_news_model: str = "qwen/qwen3.6-35b-a3b"

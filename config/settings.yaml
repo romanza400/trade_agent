@@ -168,6 +168,10 @@ news:
   llm_timeout_sec: 230
   llm_pass2_timeout_sec: 900    # увеличен timeout для тяжёлого pass-2 review
   pass2_max_tokens: 8192        # увеличен общий бюджет output (reasoning + content)
+  pass2_reasoning_enabled: true
+  pass2_reasoning_exclude: true
+  pass2_reasoning_effort: "low"
+  pass2_reasoning_max_tokens: 300
   pass2_top_n: 10               # pass-2 пересматривает только top-N pass-1 кандидатов
   pass2_market_news_enabled: true
   pass2_market_news_model: "qwen/qwen3.6-35b-a3b"
