@@ -689,7 +689,7 @@ class NewsAgent:
 
     Uses news and boosting model predictions to make trading decisions.
     """
-    PASS2_MAX_TOKENS = 4200
+    PASS2_MAX_TOKENS = 5400
     PASS2_SUMMARY_MAX_CHARS = 80
     PASS2_RISK_FLAGS_MAX_ITEMS = 2
     PASS2_RETRY_BACKOFF_SECONDS = (2.0, 4.0)
@@ -1021,7 +1021,27 @@ class NewsAgent:
             usage.get("total_tokens", "?"),
         )
 
-        content = raw["choices"][0]["message"]["content"]
+        choices = raw.get("choices") or []
+        choice0 = choices[0] if choices else {}
+        message = choice0.get("message") or {}
+        content = message.get("content") or ""
+        reasoning_content = (
+            message.get("reasoning_content")
+            or message.get("reasoning")
+            or message.get("thinking")
+            or ""
+        )
+        logger.info(
+            "Pass-2 response debug: finish_reason=%s message_keys=%s "
+            "content_len=%s reasoning_len=%s content_preview=%r reasoning_preview=%r",
+            choice0.get("finish_reason"),
+            sorted(message.keys()),
+            len(content),
+            len(str(reasoning_content)),
+            str(content)[:300],
+            str(reasoning_content)[:300],
+        )
+
         try:
             parsed = _extract_json_object_from_text(content)
             reviewed_decisions = _validate_pass2_review_response(parsed)

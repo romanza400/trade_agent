@@ -568,6 +568,7 @@ class JudgeAgent:
 
         # ---------- Pass 2: single portfolio review call ----------
         review_items: list[UniverseReviewItem] = []
+        review_ranked_items: list[tuple[float, int, UniverseReviewItem]] = []
         for candidate, news_decision in pass1_pairs:
             tech_sig = (
                 technical_signals.get(candidate.ticker)
@@ -586,19 +587,53 @@ class JudgeAgent:
             if price_dynamics and candidate.ticker in price_dynamics:
                 amp_score = compute_amplitude_score(price_dynamics[candidate.ticker])
 
-            review_items.append(
-                UniverseReviewItem(
-                    ticker=candidate.ticker,
-                    boosting_proba_up=proba_up,
-                    technical_direction=tech_dir,
-                    technical_composite_score=tech_score,
-                    pass1_action=news_decision.action,
-                    pass1_confidence=int(news_decision.confidence),
-                    pass1_summary=news_decision.summary or "",
-                    pass1_risk_flags=list(news_decision.risk_flags or []),
-                    amplitude_score=amp_score,
-                )
+            review_item = UniverseReviewItem(
+                ticker=candidate.ticker,
+                boosting_proba_up=proba_up,
+                technical_direction=tech_dir,
+                technical_composite_score=tech_score,
+                pass1_action=news_decision.action,
+                pass1_confidence=int(news_decision.confidence),
+                pass1_summary=news_decision.summary or "",
+                pass1_risk_flags=list(news_decision.risk_flags or []),
+                amplitude_score=amp_score,
             )
+            action = str(news_decision.action)
+            conf_score = max(0.0, min(10.0, float(news_decision.confidence))) / 10.0
+            if action == "long":
+                ml_signed = (proba_up - 0.5) * 2.0
+                action_bonus = 0.25
+            elif action == "short":
+                ml_signed = (0.5 - proba_up) * 2.0
+                action_bonus = 0.25
+            else:
+                ml_signed = -0.25
+                action_bonus = 0.0
+            ml_bonus = max(-0.25, min(1.0, ml_signed))
+            amp_bonus = float(amp_score or 0.0) * 0.10
+            review_ranked_items.append(
+                (conf_score + ml_bonus + action_bonus + amp_bonus, len(review_ranked_items), review_item)
+            )
+
+        pass2_top_n = max(0, int(getattr(self.settings.news, "pass2_top_n", 10)))
+        if pass2_top_n > 0 and len(review_ranked_items) > pass2_top_n:
+            selected_ranked = sorted(
+                review_ranked_items, key=lambda item: item[0], reverse=True
+            )[:pass2_top_n]
+            selected_order = {idx for _score, idx, _item in selected_ranked}
+            review_items = [
+                item
+                for _score, idx, item in review_ranked_items
+                if idx in selected_order
+            ]
+            logger.info(
+                "Pass-2 shortlist: selected top %s/%s candidates for review: %s",
+                len(review_items),
+                len(review_ranked_items),
+                [item.ticker for item in review_items],
+            )
+        else:
+            review_items = [item for _score, _idx, item in review_ranked_items]
 
         constraints = portfolio_constraints or {
             "target_positions": int(self.settings.schedule.rebalance_top_n),
