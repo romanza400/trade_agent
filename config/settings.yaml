@@ -100,7 +100,7 @@ schedule:
   # *_min_hold_minutes после открытия позиции (антишум).
   profit_watcher_enabled: true
   profit_watcher_interval_seconds: 120      # как часто опрашивать цены (общий для TP и SL)
-  profit_watcher_take_profit_pct: 1.2       # порог фиксации прибыли, % #ВАЖНО
+  profit_watcher_take_profit_pct: 0.73      # порог фиксации прибыли, % #ВАЖНО
   profit_watcher_min_hold_minutes: 1        # антишум TP: не дёргать только что открытые позиции
   profit_watcher_replace_after_close: true  # докупать ли замену через мини-цикл (для обоих триггеров)
   profit_watcher_replace_max_position_rub: 350000  # максимум на одну новую ногу watcher'а
@@ -108,7 +108,7 @@ schedule:
 
   # Stop Loss — часть того же risk watcher'а.
   stop_loss_enabled: true                   # включить SL-ветку в risk watcher'е
-  stop_loss_pct: 0.6                        # положительное число; триггер при PnL ≤ -2.0% #ВАЖНО
+  stop_loss_pct: 0.47                       # положительное число; триггер при PnL ≤ -0.47% #ВАЖНО
   stop_loss_min_hold_minutes: 1             # антишум SL (обычно меньше, чем у TP)
   stop_loss_apply_to_shorts: true           # SL действует и на шорты (убыток = цена выросла)
 
