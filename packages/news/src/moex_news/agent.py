@@ -702,12 +702,14 @@ class NewsAgent:
         api_key: Optional[str] = None,
         base_url: str = "https://polza.ai/api/v1",
         model: str = "deepseek/deepseek-v4-pro",
+        pass1_max_tokens: int = 4100,
         pass2_model: str = "qwen/qwen3.6-35b-a3b",
         timeout_sec: int = 230,
         pass2_timeout_sec: Optional[int] = None,
         pass2_max_tokens: int = 8192,
         pass2_market_news_enabled: bool = True,
         pass2_market_news_model: str = "qwen/qwen3.6-35b-a3b",
+        pass2_market_news_max_tokens: int = 3500,
         pass2_market_news_max_results: int = 5,
         pass2_market_news_timeout_sec: int = 60,
         pass2_market_news_query: str = (
@@ -724,12 +726,14 @@ class NewsAgent:
             api_key: LLM API key (default: from POLZA_API_KEY env var)
             base_url: LLM API base URL
             model: Model identifier
+            pass1_max_tokens: Max output budget for pass-1 ticker decision
             pass2_model: Model identifier for portfolio review
             timeout_sec: Request timeout
             pass2_timeout_sec: Dedicated timeout for portfolio review
             pass2_max_tokens: Max output budget for pass-2 (reasoning + content)
             pass2_market_news_enabled: Whether to add web-search market summary to pass-2
             pass2_market_news_model: LLM model used for web-search market summary
+            pass2_market_news_max_tokens: Max output budget for market web summary
             pass2_market_news_max_results: Web-search result count for market summary
             pass2_market_news_timeout_sec: Market summary request timeout
             pass2_market_news_query: Search prompt for market summary
@@ -740,12 +744,14 @@ class NewsAgent:
         self.api_key = api_key
         self.base_url = base_url
         self.model = model
+        self.pass1_max_tokens = max(512, int(pass1_max_tokens))
         self.pass2_model = pass2_model
         self.timeout_sec = timeout_sec
         self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
         self.pass2_max_tokens = max(512, int(pass2_max_tokens))
         self.pass2_market_news_enabled = pass2_market_news_enabled
         self.pass2_market_news_model = pass2_market_news_model
+        self.pass2_market_news_max_tokens = max(256, int(pass2_market_news_max_tokens))
         self.pass2_market_news_max_results = max(1, int(pass2_market_news_max_results))
         self.pass2_market_news_timeout_sec = max(10, int(pass2_market_news_timeout_sec))
         self.pass2_market_news_query = pass2_market_news_query
@@ -808,7 +814,7 @@ class NewsAgent:
                 },
             ],
             "temperature": 0.2,
-            "max_tokens": 700,
+            "max_tokens": self.pass2_market_news_max_tokens,
             "plugins": [
                 {
                     "id": "web",
@@ -934,7 +940,7 @@ class NewsAgent:
                 },
             ],
             "temperature": 0.3,
-            "max_tokens": 2500,
+            "max_tokens": self.pass1_max_tokens,
             "response_format": {"type": "json_object"},
         }
 

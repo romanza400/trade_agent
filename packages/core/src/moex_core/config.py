@@ -69,7 +69,7 @@ class ScheduleSettings(BaseSettings):
     rebalance_test_interval_minutes: int = 0
     rebalance_top_n: int = 3
     rebalance_max_shorts: int = 2
-    rebalance_cash_buffer_rub: Decimal = Decimal("100")
+    rebalance_cash_buffer_rub: Decimal = Decimal("20000")
     # If false (recommended for 2–3d cadence): longs only from real LLM BUY; no SELL→BUY synthetic long.
     rebalance_allow_promoted_long: bool = False
     # Жёсткий дедлайн полной ликвидации портфеля (ISO 8601 с TZ, например "2026-06-10T14:00:00+03:00").
@@ -203,6 +203,7 @@ class NewsSettings(BaseSettings):
     two_pass_enabled: bool = True
     llm_base_url: str = "https://polza.ai/api/v1"
     llm_model: str = "deepseek/deepseek-v4-pro"
+    pass1_max_tokens: int = 4100
     pass2_model: str = "qwen/qwen3.6-35b-a3b"
     llm_timeout_sec: int = 230
     llm_pass2_timeout_sec: int = 900
@@ -210,6 +211,7 @@ class NewsSettings(BaseSettings):
     pass2_top_n: int = 10
     pass2_market_news_enabled: bool = True
     pass2_market_news_model: str = "qwen/qwen3.6-35b-a3b"
+    pass2_market_news_max_tokens: int = 3500
     pass2_market_news_max_results: int = 5
     pass2_market_news_timeout_sec: int = 180
     pass2_market_news_query: str = (

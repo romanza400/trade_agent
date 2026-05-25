@@ -64,7 +64,7 @@ schedule:
   rebalance_test_interval_minutes: 0  # >0 — тест: пауза в минутах вместо day_pattern (на прод поставить 0) #ВАЖНО
   rebalance_top_n: 3
   rebalance_max_shorts: 3
-  rebalance_cash_buffer_rub: 100
+  rebalance_cash_buffer_rub: 20000  # всегда держим на балансе минимум 20k RUB
   # false = только реальные LLM BUY для лонгов (без «слабейший шорт → лонг»). true — для тестов/агрессивного набора.
   rebalance_allow_promoted_long: true
   # Жёсткий дедлайн полной ликвидации портфеля (ISO 8601 с TZ).
@@ -163,6 +163,7 @@ news:
   two_pass_enabled: true              # false = отключить pass-2 review_universe (оставить только pass-1)
   llm_base_url: "https://polza.ai/api/v1"
   llm_model: "deepseek/deepseek-v4-pro"
+  pass1_max_tokens: 4100
   pass2_model: "qwen/qwen3.6-35b-a3b"
   llm_timeout_sec: 230
   llm_pass2_timeout_sec: 900    # увеличен timeout для тяжёлого pass-2 review
@@ -170,6 +171,7 @@ news:
   pass2_top_n: 10               # pass-2 пересматривает только top-N pass-1 кандидатов
   pass2_market_news_enabled: true
   pass2_market_news_model: "qwen/qwen3.6-35b-a3b"
+  pass2_market_news_max_tokens: 3500
   pass2_market_news_max_results: 5
   pass2_market_news_timeout_sec: 180
   pass2_market_news_query: "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"
