@@ -164,6 +164,7 @@ news:
   llm_base_url: "https://polza.ai/api/v1"
   llm_model: "deepseek/deepseek-v4-pro"
   llm_timeout_sec: 230
+  llm_pass2_timeout_sec: 600    # отдельный большой timeout для тяжёлого pass-2 review
   news_days_back: 14           # Days of news to fetch
   news_limit: 30               # Max news items per ticker
   # 0-10. Решения LLM с confidence < min_confidence отбрасываются в HOLD.

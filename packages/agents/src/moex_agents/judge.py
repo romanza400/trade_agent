@@ -40,6 +40,7 @@ def _get_news_agent():
                 base_url=settings.news.llm_base_url,
                 model=settings.news.llm_model,
                 timeout_sec=settings.news.llm_timeout_sec,
+                pass2_timeout_sec=settings.news.llm_pass2_timeout_sec,
                 news_days_back=settings.news.news_days_back,
                 tv_news_days_back=settings.news.tv_news_days_back,
                 news_limit=settings.news.news_limit,

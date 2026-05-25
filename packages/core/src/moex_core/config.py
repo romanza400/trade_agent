@@ -204,6 +204,7 @@ class NewsSettings(BaseSettings):
     llm_base_url: str = "https://polza.ai/api/v1"
     llm_model: str = "deepseek/deepseek-v4-pro"
     llm_timeout_sec: int = 230
+    llm_pass2_timeout_sec: int = 600
     news_days_back: int = 14
     tv_news_days_back: int = 45
     news_limit: int = 30

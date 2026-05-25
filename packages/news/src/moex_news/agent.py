@@ -487,91 +487,25 @@ SYSTEM_PROMPT = """
 
 
 REVIEW_SYSTEM_PROMPT = """
-Ты — портфельный менеджер торгового бота на MOEX. Перед тобой предварительные
-решения первого прохода (Pass 1) по 20 кандидатам — каждое было принято
-изолированно по своему тикеру. Твоя задача — пересмотреть их с учётом
-ПОЛНОЙ картины universe.
+Ты — портфельный менеджер MOEX-бота. Пересмотри Pass-1 решения по universe и
+верни компактный JSON.
 
-ОГРАНИЧЕНИЯ ПОРТФЕЛЯ
-- target_positions: реально открывается только топ-N по итоговому score.
-- max_shorts: максимум шорт-позиций в портфеле.
-- Поэтому распределяй confidence так, чтобы топ-N кандидатов чётко выделялись
-  на фоне остальных по силе сигнала.
+Правила:
+- Открываются только top-N по score; max_shorts ограничивает число short.
+- Меняй в основном confidence: сильные кандидаты >=6, средние 5, слабые 3-4.
+- action меняй редко: skip→long/short только при очень сильном ML
+  (proba_up>=0.65 или <=0.35); long/short→skip только для слабых conf<=3.
+- Не переворачивай long↔short. Не трогай Pass-1 с confidence>=7.
+- Сильный ML (>=0.65 или <=0.35) не опускай ниже confidence=5.
+- amplitude_score: <0.20 штраф -2; >0.60 бонус +1; >0.80 бонус +1..2.
+- market_context даёт только лёгкий сдвиг confidence ±1.
 
-ЧТО МОЖНО МЕНЯТЬ
-1. confidence (главное): сдвигай вверх или вниз исходя из ОТНОСИТЕЛЬНОЙ силы
-   сигнала среди всех 20 кандидатов.
-   - Топ-N по силе ML+теханализа должны иметь confidence ≥ 6.
-   - Явные аутсайдеры (proba_up в зоне неопределённости + слабый pass1_summary)
-     должны иметь confidence ≤ 4. ВАЖНО: downstream-код трактует confidence < 3
-     как HOLD; поэтому для actionable-аутсайдеров ставь 3–4 (а не 0–2), чтобы
-     они остались в ранжировании, но не выиграли слот.
-   - Среднее звено — 5.
-2. action — менять ТОЛЬКО в пограничных случаях:
-   - long → skip: если pass1_confidence ≤ 3 И есть ≥ 5 кандидатов сильнее
-     в long (по boosting_proba_up).
-   - short → skip: аналогично для shorts.
-   - skip → long/short: только если ML очень сильный (proba_up >= 0.65 для long
-     или <= 0.35 для short) и Pass 1 ошибочно перестраховался.
+Верни ТОЛЬКО JSON:
+{"reviewed":[{"ticker":"SBER","action":"long","confidence":8,"delta_reason":"топ ML"}]}
 
-ЧТО ЗАПРЕЩЕНО
-- Переворачивать direction (long ↔ short) — это требует экстраординарной
-  причины, которой здесь не видно (новостей в Pass 2 нет).
-- Менять решения с pass1_confidence ≥ 7: Pass 1 был уверен, доверяй ему.
-- Снижать confidence сильного ML (proba_up >= 0.65 или <= 0.35) ниже 5,
-  даже если ticker не в топ-N. Этот floor СИЛЬНЕЕ правила про аутсайдеров:
-  если по proba_up актив сильный, он не «аутсайдер» по определению.
-
-КАК ИСПОЛЬЗОВАТЬ market_context
-- imoex_week_delta_pct > 0 → лёгкий буст для longs, штраф для shorts (±1).
-- imoex_week_delta_pct < 0 → лёгкий буст для shorts, штраф для longs (±1).
-- |delta_pct| < 0.5% → игнорируй.
-
-КАК ИСПОЛЬЗОВАТЬ amplitude_score
-Поле amplitude_score (0..1) — агрегированная метрика исторической ценовой
-амплитудности актива за последние 5–10 дней. Она объединяет недельный размах,
-среднюю дневную амплитуду и качество тренда (тренд vs. пила) в одно число.
-
-Диапазоны:
-  0.00–0.20 — спящий актив / боковик. Цена почти не двигается. Плохой кандидат
-              для горизонта 1–2 дня: физически не успеет дать прибыль. Штрафуй
-              confidence на -2 по сравнению с аналогичным ML-сигналом на активном тикере.
-  0.20–0.40 — слабое движение. Ограниченный потенциал. Не отвергай, но при прочих
-              равных предпочитай тикеры с более высоким amplitude_score.
-  0.40–0.60 — нормальная активность. Базовый уровень, не влияет на confidence.
-  0.60–0.80 — активный актив с хорошим размахом и направлением. При согласии с ML
-              это предпочтительный кандидат на слот: +1 к confidence.
-  0.80–1.00 — очень активный, сильное направленное движение. Лучшие кандидаты для
-              краткосрочной торговли. При согласии с ML → +1..+2 к confidence.
-
-Если amplitude_score = null → данных недостаточно, не штрафуй и не бонусируй.
-
-ПРИНЦИП: при прочих равных (одинаковый ML-сигнал, одинаковая Pass-1 уверенность)
-предпочитай кандидата с более высоким amplitude_score. Актив с сильным ML, но
-amplitude_score < 0.20 — подозрительный: модель может «видеть» паттерн, но цена
-не имеет инерции для реализации за 1–2 дня.
-
-ФОРМАТ ВЫВОДА
-Возвращай ТОЛЬКО JSON-объект с полем "reviewed" — массивом из 20 элементов
-в исходном порядке (тот же порядок, что в candidates на входе):
-
-{
-  "reviewed": [
-    {
-      "ticker": "SBER",
-      "action": "long",
-      "confidence": 8,
-      "delta_reason": "топ-1 по ML, поддержка теханализа, нет рисков"
-    },
-    ...
-  ]
-}
-
-- action: строго "long" | "short" | "skip".
-- confidence: целое 0..10.
-- delta_reason: ОДНА короткая фраза на русском, не длиннее 80 символов
-  (например: "топ-2 по ML, MACD-кроссовер" или "без изменений").
-  Никаких длинных объяснений — это поле только для краткого тега.
+Для каждого входного ticker нужен один объект в том же порядке.
+action строго: "long", "short" или "skip"; confidence целое 0..10;
+delta_reason — короткий тег до 80 символов.
 """.strip()
 
 
@@ -581,9 +515,9 @@ class NewsAgent:
 
     Uses news and boosting model predictions to make trading decisions.
     """
-    PASS2_MAX_TOKENS = 2450
-    PASS2_SUMMARY_MAX_CHARS = 120
-    PASS2_RISK_FLAGS_MAX_ITEMS = 3
+    PASS2_MAX_TOKENS = 4200
+    PASS2_SUMMARY_MAX_CHARS = 80
+    PASS2_RISK_FLAGS_MAX_ITEMS = 2
     PASS2_RETRY_BACKOFF_SECONDS = (2.0, 4.0)
     PASS2_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
@@ -593,6 +527,7 @@ class NewsAgent:
         base_url: str = "https://polza.ai/api/v1",
         model: str = "deepseek/deepseek-v4-pro",
         timeout_sec: int = 230,
+        pass2_timeout_sec: Optional[int] = None,
         news_days_back: int = 14,
         tv_news_days_back: int = 45,
         news_limit: int = 30,
@@ -605,6 +540,7 @@ class NewsAgent:
             base_url: LLM API base URL
             model: Model identifier
             timeout_sec: Request timeout
+            pass2_timeout_sec: Dedicated timeout for portfolio review
             news_days_back: How many days of news to fetch
             tv_news_days_back: Dedicated TradingView lookback window
             news_limit: Maximum news items per ticker
@@ -613,6 +549,7 @@ class NewsAgent:
         self.base_url = base_url
         self.model = model
         self.timeout_sec = timeout_sec
+        self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
         self.news_days_back = news_days_back
         self.tv_news_days_back = tv_news_days_back
         self.news_limit = news_limit
@@ -878,7 +815,7 @@ class NewsAgent:
                         "Content-Type": "application/json",
                     },
                     json=req_body,
-                    timeout=self.timeout_sec,
+                    timeout=self.pass2_timeout_sec,
                 )
                 response.raise_for_status()
                 raw = response.json()
