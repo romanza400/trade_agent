@@ -166,6 +166,10 @@ news:
   llm_timeout_sec: 230
   llm_pass2_timeout_sec: 600    # отдельный большой timeout для тяжёлого pass-2 review
   pass2_top_n: 10               # pass-2 пересматривает только top-N pass-1 кандидатов
+  pass2_market_news_enabled: true
+  pass2_market_news_max_results: 5
+  pass2_market_news_timeout_sec: 60
+  pass2_market_news_query: "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"
   news_days_back: 14           # Days of news to fetch
   news_limit: 30               # Max news items per ticker
   # 0-10. Решения LLM с confidence < min_confidence отбрасываются в HOLD.

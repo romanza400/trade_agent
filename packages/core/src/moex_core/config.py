@@ -206,6 +206,12 @@ class NewsSettings(BaseSettings):
     llm_timeout_sec: int = 230
     llm_pass2_timeout_sec: int = 600
     pass2_top_n: int = 10
+    pass2_market_news_enabled: bool = True
+    pass2_market_news_max_results: int = 5
+    pass2_market_news_timeout_sec: int = 60
+    pass2_market_news_query: str = (
+        "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"
+    )
     news_days_back: int = 14
     tv_news_days_back: int = 45
     news_limit: int = 30

@@ -673,6 +673,8 @@ REVIEW_SYSTEM_PROMPT = """
 - Сильный ML (>=0.65 или <=0.35) не опускай ниже confidence=5.
 - amplitude_score: <0.20 штраф -2; >0.60 бонус +1; >0.80 бонус +1..2.
 - market_context даёт только лёгкий сдвиг confidence ±1.
+- market_news_summary — свежая краткая выжимка по рынку РФ/MOEX; используй только
+  как общий фон и не заменяй ею ML/technical.
 
 Верни ТОЛЬКО JSON:
 {"r":[["SBER","long",8,"топ ML"]]}
@@ -702,6 +704,12 @@ class NewsAgent:
         model: str = "deepseek/deepseek-v4-pro",
         timeout_sec: int = 230,
         pass2_timeout_sec: Optional[int] = None,
+        pass2_market_news_enabled: bool = True,
+        pass2_market_news_max_results: int = 5,
+        pass2_market_news_timeout_sec: int = 60,
+        pass2_market_news_query: str = (
+            "главные новости российского фондового рынка MOEX сегодня акции рубль нефть санкции"
+        ),
         news_days_back: int = 14,
         tv_news_days_back: int = 45,
         news_limit: int = 30,
@@ -715,6 +723,10 @@ class NewsAgent:
             model: Model identifier
             timeout_sec: Request timeout
             pass2_timeout_sec: Dedicated timeout for portfolio review
+            pass2_market_news_enabled: Whether to add web-search market summary to pass-2
+            pass2_market_news_max_results: Web-search result count for market summary
+            pass2_market_news_timeout_sec: Market summary request timeout
+            pass2_market_news_query: Search prompt for market summary
             news_days_back: How many days of news to fetch
             tv_news_days_back: Dedicated TradingView lookback window
             news_limit: Maximum news items per ticker
@@ -724,6 +736,10 @@ class NewsAgent:
         self.model = model
         self.timeout_sec = timeout_sec
         self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
+        self.pass2_market_news_enabled = pass2_market_news_enabled
+        self.pass2_market_news_max_results = max(1, int(pass2_market_news_max_results))
+        self.pass2_market_news_timeout_sec = max(10, int(pass2_market_news_timeout_sec))
+        self.pass2_market_news_query = pass2_market_news_query
         self.news_days_back = news_days_back
         self.tv_news_days_back = tv_news_days_back
         self.news_limit = news_limit
@@ -747,6 +763,87 @@ class NewsAgent:
         if isinstance(exc, requests.HTTPError) and exc.response is not None:
             return int(exc.response.status_code) in cls.PASS2_RETRYABLE_STATUS_CODES
         return False
+
+    def fetch_pass2_market_news_summary(self) -> str:
+        """
+        Fetch a short current-market summary via Polza web plugin for pass-2.
+
+        This is intentionally separate from the JSON-only pass-2 request because
+        web-search annotations and strict JSON response_format do not mix well.
+        Any failure returns an empty string so trading falls back to the normal
+        pass-2 payload without stopping the bot.
+        """
+        if not self.pass2_market_news_enabled:
+            return ""
+
+        api_key = self._get_api_key()
+        today = datetime.now(tz=TZ).strftime("%Y-%m-%d")
+        search_prompt = f"{self.pass2_market_news_query} {today}"
+        req_body = {
+            "model": self.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Ты кратко суммируешь свежий фон российского фондового рынка. "
+                        "Верни только 4-6 коротких пунктов на русском: рынок, рубль, нефть, "
+                        "санкции/геополитика, ключевые сектора/эмитенты MOEX. Без JSON."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Найди и кратко обобщи главные новости российского фондового "
+                        f"рынка/MOEX за сегодня ({today}). Не давай торговых рекомендаций."
+                    ),
+                },
+            ],
+            "temperature": 0.2,
+            "max_tokens": 700,
+            "plugins": [
+                {
+                    "id": "web",
+                    "max_results": self.pass2_market_news_max_results,
+                    "search_prompt": search_prompt,
+                }
+            ],
+        }
+
+        try:
+            response = requests.post(
+                f"{self.base_url.rstrip('/')}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=req_body,
+                timeout=self.pass2_market_news_timeout_sec,
+            )
+            response.raise_for_status()
+            raw = response.json()
+            choice0 = (raw.get("choices") or [{}])[0]
+            message = choice0.get("message") or {}
+            content = str(message.get("content") or "").strip()
+            annotations = message.get("annotations") or []
+            usage = raw.get("usage", {}) or {}
+            if not content:
+                logger.warning("Pass-2 market web summary returned empty content")
+                return ""
+            summary = content[:1200]
+            logger.info(
+                "Pass-2 market web summary fetched: chars=%s annotations=%s "
+                "tokens prompt=%s completion=%s total=%s preview=%r",
+                len(summary),
+                len(annotations) if isinstance(annotations, list) else "?",
+                usage.get("prompt_tokens", "?"),
+                usage.get("completion_tokens", "?"),
+                usage.get("total_tokens", "?"),
+                summary[:300],
+            )
+            return summary
+        except Exception as exc:  # noqa: BLE001 - market summary must never stop trading
+            logger.warning("Pass-2 market web summary failed: %s", exc)
+            return ""
 
     def decide(
         self,
@@ -954,6 +1051,9 @@ class NewsAgent:
             "market_context": market_context or {},
             "candidates": candidates_payload,
         }
+        market_news_summary = self.fetch_pass2_market_news_summary()
+        if market_news_summary:
+            review_payload["market_news_summary"] = market_news_summary
 
         api_key = self._get_api_key()
         req_body = {
