@@ -200,9 +200,10 @@ class BoostingSettings(BaseSettings):
 class NewsSettings(BaseSettings):
     """News sentiment and LLM settings."""
     enabled: bool = True
+    two_pass_enabled: bool = True
     llm_base_url: str = "https://polza.ai/api/v1"
     llm_model: str = "deepseek/deepseek-v4-pro"
-    llm_timeout_sec: int = 90
+    llm_timeout_sec: int = 230
     news_days_back: int = 14
     tv_news_days_back: int = 45
     news_limit: int = 30

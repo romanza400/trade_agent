@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
@@ -580,13 +581,18 @@ class NewsAgent:
 
     Uses news and boosting model predictions to make trading decisions.
     """
+    PASS2_MAX_TOKENS = 2450
+    PASS2_SUMMARY_MAX_CHARS = 120
+    PASS2_RISK_FLAGS_MAX_ITEMS = 3
+    PASS2_RETRY_BACKOFF_SECONDS = (2.0, 4.0)
+    PASS2_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
     def __init__(
         self,
         api_key: Optional[str] = None,
         base_url: str = "https://polza.ai/api/v1",
         model: str = "deepseek/deepseek-v4-pro",
-        timeout_sec: int = 90,
+        timeout_sec: int = 230,
         news_days_back: int = 14,
         tv_news_days_back: int = 45,
         news_limit: int = 30,
@@ -621,6 +627,15 @@ class NewsAgent:
         self.api_key = key
         logger.info(f"POLZA_API_KEY initialized for news agent {self.api_key[:9]}...")
         return key
+
+    @classmethod
+    def _is_retryable_pass2_error(cls, exc: Exception) -> bool:
+        """Whether pass-2 request error is worth retrying."""
+        if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+            return True
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            return int(exc.response.status_code) in cls.PASS2_RETRYABLE_STATUS_CODES
+        return False
 
     def decide(
         self,
@@ -811,8 +826,10 @@ class NewsAgent:
                 ),
                 "pass1_action": it.pass1_action,
                 "pass1_confidence": int(it.pass1_confidence),
-                "pass1_summary": it.pass1_summary[:240],
-                "pass1_risk_flags": list(it.pass1_risk_flags or [])[:5],
+                "pass1_summary": it.pass1_summary[: self.PASS2_SUMMARY_MAX_CHARS],
+                "pass1_risk_flags": list(it.pass1_risk_flags or [])[
+                    : self.PASS2_RISK_FLAGS_MAX_ITEMS
+                ],
                 "amplitude_score": (
                     round(float(it.amplitude_score), 3)
                     if it.amplitude_score is not None
@@ -842,23 +859,48 @@ class NewsAgent:
                 },
             ],
             "temperature": 0.2,
-            "max_tokens": 4500,
+            "max_tokens": self.PASS2_MAX_TOKENS,
             "response_format": {"type": "json_object"},
         }
 
         logger.info("Requesting Pass-2 portfolio review for %s tickers", len(items))
+        endpoint = f"{self.base_url.rstrip('/')}/chat/completions"
+        raw: Optional[dict[str, Any]] = None
+        max_attempts = len(self.PASS2_RETRY_BACKOFF_SECONDS) + 1
+        last_error: Optional[Exception] = None
 
-        response = requests.post(
-            f"{self.base_url.rstrip('/')}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=req_body,
-            timeout=self.timeout_sec,
-        )
-        response.raise_for_status()
-        raw = response.json()
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = requests.post(
+                    endpoint,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=req_body,
+                    timeout=self.timeout_sec,
+                )
+                response.raise_for_status()
+                raw = response.json()
+                break
+            except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as exc:
+                last_error = exc
+                if not self._is_retryable_pass2_error(exc) or attempt >= max_attempts:
+                    raise
+                delay = self.PASS2_RETRY_BACKOFF_SECONDS[attempt - 1]
+                logger.warning(
+                    "Pass-2 request attempt %s/%s failed (%s) — retry in %.1fs",
+                    attempt,
+                    max_attempts,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+
+        if raw is None:
+            raise RuntimeError(
+                f"Pass-2 request failed after {max_attempts} attempts: {last_error}"
+            )
 
         usage = raw.get("usage", {}) or {}
         logger.info(

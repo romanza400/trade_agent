@@ -478,6 +478,21 @@ class JudgeAgent:
         On any Pass-2 failure we silently fall back to the Pass-1 results, so the
         bot never regresses below the previous behaviour.
         """
+        if not bool(getattr(self.settings.news, "two_pass_enabled", True)):
+            logger.info(
+                "Two-pass disabled by settings.news.two_pass_enabled=false — "
+                "falling back to single-pass batch_decide_with_llm"
+            )
+            return self.batch_decide_with_llm(
+                candidates=candidates,
+                boosting_signals=boosting_signals,
+                current_prices=current_prices,
+                cash_rub=cash_rub,
+                open_positions=open_positions,
+                market_context=market_context,
+                technical_signals=technical_signals,
+            )
+
         news_agent = _get_news_agent()
         if news_agent is None or not self.settings.news.enabled:
             logger.warning(
@@ -600,7 +615,8 @@ class JudgeAgent:
                 )
             except Exception as e:
                 logger.warning(
-                    f"Pass 2 review_universe failed: {e} — using Pass 1 results as-is"
+                    "Pass 2 review_universe failed (pass2_fallback_to_pass1): "
+                    f"{e} — using Pass 1 results as-is"
                 )
                 reviewed = {}
 

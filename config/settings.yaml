@@ -160,9 +160,10 @@ boosting:
 # News sentiment and LLM settings
 news:
   enabled: true
+  two_pass_enabled: true              # false = отключить pass-2 review_universe (оставить только pass-1)
   llm_base_url: "https://polza.ai/api/v1"
   llm_model: "deepseek/deepseek-v4-pro"
-  llm_timeout_sec: 90
+  llm_timeout_sec: 230
   news_days_back: 14           # Days of news to fetch
   news_limit: 30               # Max news items per ticker
   # 0-10. Решения LLM с confidence < min_confidence отбрасываются в HOLD.
