@@ -18,6 +18,13 @@ from typing import Any, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import requests
+from pydantic import (
+    BaseModel,
+    Field as PydanticField,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from moex_news.fetcher import NewsItem, fetch_ticker_news
 
@@ -85,6 +92,77 @@ class ReviewedDecision:
     action: Action
     confidence: int  # 0..10 scale
     delta_reason: str = ""
+
+
+class Pass2ReviewEntry(BaseModel):
+    """Validated Pass-2 row.
+
+    Compact format: ["SBER", "short", 5, "top ML"].
+    Legacy dict format is accepted for backward compatibility.
+    """
+
+    ticker: str
+    action: Action
+    confidence: int
+    delta_reason: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_compact_row(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            if len(value) < 3:
+                raise ValueError("compact review row must have at least 3 items")
+            return {
+                "ticker": value[0],
+                "action": value[1],
+                "confidence": value[2],
+                "delta_reason": value[3] if len(value) > 3 else "",
+            }
+        return value
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def _normalize_ticker(cls, value: Any) -> str:
+        ticker = str(value or "").strip().upper()
+        if not ticker:
+            raise ValueError("ticker is empty")
+        return ticker
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _normalize_action(cls, value: Any) -> str:
+        return str(value or "").strip().lower()
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _normalize_confidence(cls, value: Any) -> int:
+        try:
+            confidence = int(value)
+        except (TypeError, ValueError):
+            confidence = 0
+        return max(0, min(10, confidence))
+
+    @field_validator("delta_reason", mode="before")
+    @classmethod
+    def _normalize_delta_reason(cls, value: Any) -> str:
+        return str(value or "").strip()[:80]
+
+
+class Pass2ReviewResponse(BaseModel):
+    """Validated Pass-2 envelope.
+
+    New compact shape is {"r": [[ticker, action, confidence, tag], ...]}.
+    Old {"reviewed": [{"ticker": ...}]} responses are still accepted.
+    """
+
+    r: list[Any] = PydanticField(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_legacy_reviewed_key(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "r" not in value and "reviewed" in value:
+            return {"r": value.get("reviewed")}
+        return value
 
 
 def _extract_json_object_from_text(text: str) -> dict[str, Any]:
@@ -222,6 +300,102 @@ def _recover_partial_reviewed_array(text: str) -> list[dict[str, Any]]:
         i = end
 
     return out
+
+
+def _recover_partial_compact_review_array(text: str) -> list[list[Any]]:
+    """
+    Best-effort partial recovery for compact Pass-2 ``{"r": [[...], ...]}``.
+
+    If the model truncates the outer array, every fully closed inner row is still
+    usable. The unfinished trailing row is discarded.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+
+    array_start = raw.find('"r"')
+    if array_start == -1:
+        return []
+    bracket = raw.find("[", array_start)
+    if bracket == -1:
+        return []
+
+    out: list[list[Any]] = []
+    i = bracket + 1
+    n = len(raw)
+    while i < n:
+        while i < n and raw[i] in " \t\r\n,":
+            i += 1
+        if i >= n or raw[i] != "[":
+            break
+
+        depth = 0
+        in_str = False
+        escaped = False
+        row_start = i
+        end = -1
+        while i < n:
+            ch = raw[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+            i += 1
+
+        if end == -1:
+            break
+
+        chunk = raw[row_start:end]
+        try:
+            parsed = json.loads(chunk)
+            if isinstance(parsed, list):
+                out.append(parsed)
+        except json.JSONDecodeError:
+            pass
+        i = end
+
+    return out
+
+
+def _validate_pass2_review_entries(entries: list[Any]) -> list[ReviewedDecision]:
+    """Validate compact/legacy Pass-2 rows without letting one bad row fail all."""
+    reviewed: list[ReviewedDecision] = []
+    for entry in entries:
+        try:
+            item = Pass2ReviewEntry.model_validate(entry)
+        except ValidationError as exc:
+            logger.warning("Pass-2 invalid review row ignored: %s", exc)
+            continue
+        reviewed.append(
+            ReviewedDecision(
+                ticker=item.ticker,
+                action=item.action,
+                confidence=item.confidence,
+                delta_reason=item.delta_reason,
+            )
+        )
+    return reviewed
+
+
+def _validate_pass2_review_response(payload: dict[str, Any]) -> list[ReviewedDecision]:
+    """Validate a full Pass-2 response envelope with Pydantic."""
+    envelope = Pass2ReviewResponse.model_validate(payload)
+    if not isinstance(envelope.r, list):
+        return []
+    return _validate_pass2_review_entries(envelope.r)
 
 
 def _coerce_decision_payload_from_text(text: str) -> dict[str, Any]:
@@ -501,11 +675,11 @@ REVIEW_SYSTEM_PROMPT = """
 - market_context даёт только лёгкий сдвиг confidence ±1.
 
 Верни ТОЛЬКО JSON:
-{"reviewed":[{"ticker":"SBER","action":"long","confidence":8,"delta_reason":"топ ML"}]}
+{"r":[["SBER","long",8,"топ ML"]]}
 
-Для каждого входного ticker нужен один объект в том же порядке.
-action строго: "long", "short" или "skip"; confidence целое 0..10;
-delta_reason — короткий тег до 80 символов.
+Для каждого входного ticker нужна одна строка массива в том же порядке:
+[ticker, action, confidence, tag]. action строго "long"|"short"|"skip";
+confidence целое 0..10; tag — короткий тег до 80 символов.
 """.strip()
 
 
@@ -791,7 +965,7 @@ class NewsAgent:
                     "content": (
                         "Данные предварительных решений Pass 1:\n"
                         f"{json.dumps(review_payload, ensure_ascii=False, indent=2)}\n\n"
-                        'Верни строго JSON: {"reviewed": [ ... ]}'
+                        'Верни строго компактный JSON: {"r":[["TICKER","long|short|skip",5,"tag"]]}'
                     ),
                 },
             ],
@@ -850,43 +1024,32 @@ class NewsAgent:
         content = raw["choices"][0]["message"]["content"]
         try:
             parsed = _extract_json_object_from_text(content)
-            reviewed_list = parsed.get("reviewed", [])
-        except RuntimeError as parse_err:
+            reviewed_decisions = _validate_pass2_review_response(parsed)
+        except (RuntimeError, ValidationError) as parse_err:
             logger.warning(
                 "Pass-2 JSON parse failed: %s — trying partial recovery", parse_err
             )
-            reviewed_list = _recover_partial_reviewed_array(content)
-            if not reviewed_list:
+            compact_rows = _recover_partial_compact_review_array(content)
+            if compact_rows:
+                reviewed_decisions = _validate_pass2_review_entries(compact_rows)
+            else:
+                legacy_rows = _recover_partial_reviewed_array(content)
+                reviewed_decisions = _validate_pass2_review_entries(legacy_rows)
+
+            if not reviewed_decisions:
                 return {}
             logger.info(
-                "Pass-2 partial recovery salvaged %s entries from broken JSON",
-                len(reviewed_list),
+                "Pass-2 partial recovery salvaged %s valid entries from broken JSON",
+                len(reviewed_decisions),
             )
 
-        if not isinstance(reviewed_list, list):
-            logger.warning("Pass-2 returned non-list 'reviewed' field, ignoring")
+        if not reviewed_decisions:
+            logger.warning("Pass-2 returned no valid review rows, ignoring")
             return {}
 
         result: dict[str, ReviewedDecision] = {}
-        for entry in reviewed_list:
-            if not isinstance(entry, dict):
-                continue
-            ticker = str(entry.get("ticker", "")).strip().upper()
-            action = str(entry.get("action", "")).strip().lower()
-            if not ticker or action not in {"long", "short", "skip"}:
-                continue
-            try:
-                confidence = int(entry.get("confidence", 0))
-            except (TypeError, ValueError):
-                confidence = 0
-            confidence = max(0, min(10, confidence))
-            delta_reason = str(entry.get("delta_reason", "") or "").strip()[:240]
-            result[ticker] = ReviewedDecision(
-                ticker=ticker,
-                action=action,  # type: ignore[arg-type]
-                confidence=confidence,
-                delta_reason=delta_reason,
-            )
+        for decision in reviewed_decisions:
+            result[decision.ticker] = decision
 
         logger.info(
             "Pass-2 review parsed: %s/%s tickers revised", len(result), len(items)
