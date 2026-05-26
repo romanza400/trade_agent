@@ -215,7 +215,7 @@ class NewsSettings(BaseSettings):
     enabled: bool = True
     two_pass_enabled: bool = True
     llm_base_url: str = "https://polza.ai/api/v1"
-    llm_model: str = "deepseek/deepseek-v4-pro"
+    llm_model: str = "deepseek/deepseek-v4-flash"
     pass1_max_tokens: int = 4100
     pass1_thinking_disabled: bool = True
     pass2_model: str = "qwen/qwen3.6-35b-a3b"

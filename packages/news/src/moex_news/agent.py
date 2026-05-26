@@ -781,7 +781,7 @@ class NewsAgent:
         self,
         api_key: Optional[str] = None,
         base_url: str = "https://polza.ai/api/v1",
-        model: str = "deepseek/deepseek-v4-pro",
+        model: str = "deepseek/deepseek-v4-flash",
         pass1_max_tokens: int = 4100,
         pass1_thinking_disabled: bool = True,
         pass2_model: str = "qwen/qwen3.6-35b-a3b",
