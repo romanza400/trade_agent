@@ -210,7 +210,13 @@ class TradingBot:
         # при подтверждённом закрытии и в _refresh_local_positions_from_broker
         # для тикеров, которых больше нет у брокера.
         self._watcher_replace_until: dict[str, datetime] = {}
-    
+        # Реестр SL-иммунитета для позиций, открытых через mini-replace.
+        # Ключ — тикер, значение — datetime, до которого Stop Loss НЕ
+        # срабатывает для этой позиции (Take Profit работает в любой момент).
+        # Длительность: watcher_replace_sl_immunity_minutes (по умолчанию 5 ч).
+        # Чистится в _drop_entry_time и _refresh_local_positions_from_broker.
+        self._watcher_sl_immune_until: dict[str, datetime] = {}
+
     async def initialize(self) -> None:
         """Initialize the bot and load state."""
         logger.info("Initializing trading bot...")
@@ -1208,6 +1214,9 @@ class TradingBot:
         for stale_ticker in list(self._watcher_replace_until.keys()):
             if stale_ticker not in broker_tickers:
                 self._watcher_replace_until.pop(stale_ticker, None)
+        for stale_ticker in list(self._watcher_sl_immune_until.keys()):
+            if stale_ticker not in broker_tickers:
+                self._watcher_sl_immune_until.pop(stale_ticker, None)
         self.portfolio.positions = []
         for ticker, info in detail.items():
             sh = int(info.get("shares", 0))
@@ -1290,6 +1299,8 @@ class TradingBot:
             logger.debug("entry_price registry: %s closed, dropped", ticker)
         if self._watcher_replace_until.pop(ticker, None) is not None:
             logger.debug("watcher_replace registry: %s closed, dropped", ticker)
+        if self._watcher_sl_immune_until.pop(ticker, None) is not None:
+            logger.debug("watcher_sl_immune registry: %s closed, dropped", ticker)
 
     def _mark_watcher_replace_immunity(self, ticker: str) -> None:
         """Поставить тикеру 24-часовой иммунитет от закрытия ОСНОВНЫМ rebalance.
@@ -1312,6 +1323,28 @@ class TradingBot:
         logger.info(
             "watcher_replace immunity set: %s protected from main rebalance "
             "until %s (~%d min)",
+            ticker, until.isoformat(), minutes,
+        )
+
+    def _mark_watcher_sl_immunity(self, ticker: str) -> None:
+        """Подавить SL для позиции, открытой через mini-replace (watcher/time-checker).
+
+        В течение watcher_replace_sl_immunity_minutes минут после открытия
+        Stop Loss НЕ срабатывает для этой позиции. Take Profit продолжает
+        работать в любой момент. По истечении иммунитета SL действует как обычно.
+
+        Длительность берётся из ``schedule.watcher_replace_sl_immunity_minutes``.
+        Если параметр 0 — иммунитет не ставится.
+        """
+        minutes = int(
+            getattr(self.settings.schedule, "watcher_replace_sl_immunity_minutes", 0)
+        )
+        if minutes <= 0:
+            return
+        until = datetime.now(tz=TZ) + timedelta(minutes=minutes)
+        self._watcher_sl_immune_until[ticker] = until
+        logger.info(
+            "watcher_sl_immunity set: %s SL suppressed until %s (~%d min) — TP still active",
             ticker, until.isoformat(), minutes,
         )
 
@@ -1637,7 +1670,18 @@ class TradingBot:
                 elif hold_min < sl_min_hold:
                     pass
                 else:
-                    trigger = "SL"
+                    # SL-иммунитет: позиции, открытые watcher'ом/time-checker'ом,
+                    # защищены от SL в первые watcher_replace_sl_immunity_minutes.
+                    sl_immune_until = self._watcher_sl_immune_until.get(pos.ticker)
+                    if sl_immune_until and now < sl_immune_until:
+                        mins_left = (sl_immune_until - now).total_seconds() / 60.0
+                        logger.info(
+                            "RISK WATCHER: %s SL suppressed (watcher_sl_immunity "
+                            "~%.0f min left) — skip SL, TP still active",
+                            pos.ticker, mins_left,
+                        )
+                    else:
+                        trigger = "SL"
 
             if trigger:
                 candidates.append((pos, px, pnl_pct, side, trigger))
@@ -1988,6 +2032,7 @@ class TradingBot:
             # rebalance. Time checker и risk watcher этот иммунитет не учитывают.
             if decision.ticker in self._position_entry_times:
                 self._mark_watcher_replace_immunity(decision.ticker)
+                self._mark_watcher_sl_immunity(decision.ticker)
                 blocked.add(decision.ticker)
                 open_tickers.add(decision.ticker)
                 opened_count += 1
@@ -2068,7 +2113,8 @@ class TradingBot:
 
     async def _check_and_close_aged_positions(self, max_hold_min: int) -> None:
         """
-        Один проход time checker'а: найти позиции старше max_hold_min с PnL > 0 и закрыть.
+        Один проход time checker'а: найти позиции старше max_hold_min с
+        PnL >= time_checker_min_profit_pct и закрыть.
         Вызывается под self._cycle_lock.
 
         После закрытия — если хотя бы одна позиция закрылась — запускается тот
@@ -2085,6 +2131,9 @@ class TradingBot:
         current_prices = await self.moex_client.get_current_prices(tickers)
         if not current_prices:
             return
+
+        sched = self.settings.schedule
+        min_profit_pct = float(getattr(sched, "time_checker_min_profit_pct", 0.0))
 
         closed_tickers: list[str] = []
         for pos in list(self.portfolio.positions):
@@ -2108,11 +2157,11 @@ class TradingBot:
             else:
                 pnl_pct = float((px - pos.entry_price) / pos.entry_price * Decimal("100"))
 
-            if pnl_pct <= 0:
-                # Не в прибыли — не трогаем.
+            if pnl_pct < min_profit_pct:
+                # Ниже минимального порога прибыли — не трогаем.
                 logger.info(
-                    "TIME CHECKER: %s held=%.0fmin pnl=%+.2f%% (≤0) — skip",
-                    pos.ticker, age_min, pnl_pct,
+                    "TIME CHECKER: %s held=%.0fmin pnl=%+.2f%% (< min_profit=%.2f%%) — skip",
+                    pos.ticker, age_min, pnl_pct, min_profit_pct,
                 )
                 continue
 

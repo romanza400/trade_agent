@@ -148,17 +148,30 @@ class ScheduleSettings(BaseSettings):
     # 0 = иммунитет отключён (стандартное поведение).
     watcher_replace_immunity_minutes: int = 1440  # 24 часа
 
+    # SL-иммунитет для позиций, открытых через mini-replace
+    # (risk watcher или time checker).
+    # В течение watcher_replace_sl_immunity_minutes минут после открытия
+    # Stop Loss НЕ срабатывает для таких позиций.
+    # Take Profit продолжает работать в любой момент.
+    # После истечения иммунитета SL работает как обычно.
+    # Реестр живёт в TradingBot._watcher_sl_immune_until.
+    # 0 = отключить SL-иммунитет (SL действует сразу после sl_min_hold_minutes).
+    watcher_replace_sl_immunity_minutes: int = 300  # 5 часов
+
     # ---- Time Checker (возрастная фиксация прибыли) ----
     # Отдельный параллельный цикл (не связан с risk watcher'ом). Каждые
     # time_checker_interval_seconds проходит по позициям и закрывает те,
     # которые:
     #   a) старше time_checker_max_hold_minutes минут (по реестру entry_time);
-    #   b) находятся в плюсе (PnL > 0).
+    #   b) PnL >= time_checker_min_profit_pct (минимальный порог прибыли, %).
     # Смысл: позиция живёт достаточно долго → пусть фиксирует прибыль, даже
-    # если она не дотянула до TP%. Если PnL ≤ 0 — не трогаем, ждём или SL.
+    # если она не дотянула до TP%. Если PnL ниже порога — не трогаем, ждём или SL.
+    # Порог защищает от закрытия с нулевой/отрицательной прибылью и потери
+    # на комиссии при почти нулевом PnL.
     time_checker_enabled: bool = True
     time_checker_interval_seconds: int = 3600  # 1 час
     time_checker_max_hold_minutes: int = 330   # ~5.5 часов
+    time_checker_min_profit_pct: float = 0.14  # минимальный PnL%, ниже которого не закрываем
 
     # ---- Graceful Shutdown (закрытие позиций по SIGTERM) ----
     # Когда контейнер получает SIGTERM (docker stop / k8s preStop), бот:

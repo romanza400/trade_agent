@@ -126,11 +126,19 @@ schedule:
   # 0 = выключить иммунитет.
   watcher_replace_immunity_minutes: 1440        # 24 часа
 
+  # SL-иммунитет для позиций, открытых watcher'ом или time-checker'ом.
+  # В первые N минут после открытия Stop Loss НЕ срабатывает.
+  # Take Profit продолжает работать в любой момент (в т.ч. внутри окна).
+  # После истечения иммунитета SL работает как обычно.
+  # 0 = отключить (SL действует сразу после stop_loss_min_hold_minutes).
+  watcher_replace_sl_immunity_minutes: 300      # 5 часов
+
   # ---- Time Checker (возрастная фиксация в плюс) ----
   # Отдельный цикл: каждый час ищет позиции старше 5.5 часов с PnL > 0 и закрывает их.
   time_checker_enabled: true
   time_checker_interval_seconds: 3700      # каждый час
   time_checker_max_hold_minutes: 370        # 5.5 часов
+  time_checker_min_profit_pct: 0.14        # минимальный PnL% для закрытия (защита от комиссии)
 
   # ---- Graceful Shutdown ----
   # При SIGTERM (docker stop) закрыть все позиции у брокера перед выходом.
