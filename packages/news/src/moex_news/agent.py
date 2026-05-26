@@ -783,6 +783,7 @@ class NewsAgent:
         base_url: str = "https://polza.ai/api/v1",
         model: str = "deepseek/deepseek-v4-pro",
         pass1_max_tokens: int = 4100,
+        pass1_thinking_disabled: bool = True,
         pass2_model: str = "qwen/qwen3.6-35b-a3b",
         timeout_sec: int = 230,
         pass2_timeout_sec: Optional[int] = None,
@@ -811,6 +812,7 @@ class NewsAgent:
             base_url: LLM API base URL
             model: Model identifier
             pass1_max_tokens: Max output budget for pass-1 ticker decision
+            pass1_thinking_disabled: Disable DeepSeek thinking mode on pass-1 (Polza API)
             pass2_model: Model identifier for portfolio review
             timeout_sec: Request timeout
             pass2_timeout_sec: Dedicated timeout for portfolio review
@@ -833,6 +835,7 @@ class NewsAgent:
         self.base_url = base_url
         self.model = model
         self.pass1_max_tokens = max(512, int(pass1_max_tokens))
+        self.pass1_thinking_disabled = bool(pass1_thinking_disabled)
         self.pass2_model = pass2_model
         self.timeout_sec = timeout_sec
         self.pass2_timeout_sec = pass2_timeout_sec or timeout_sec
@@ -1035,6 +1038,8 @@ class NewsAgent:
             "max_tokens": self.pass1_max_tokens,
             "response_format": {"type": "json_object"},
         }
+        if self.pass1_thinking_disabled:
+            req_body["thinking"] = {"type": "disabled"}
 
         logger.info(f"Requesting LLM decision for {ticker}")
 
