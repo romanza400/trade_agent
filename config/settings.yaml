@@ -78,8 +78,8 @@ schedule:
   # (+1 = бустинг полностью «за» направление LLM, -1 = «против»).
   # w_boost — теперь ЗНАКОВЫЙ: при противоречии бустинга score падает (штраф).
   # w_agree — мультипликативный бонус ТОЛЬКО когда оба сигнала согласны (ml_signed > 0).
-  score_llm_weight: 0.6
-  score_boost_weight: 0.4
+  score_llm_weight: 0.55
+  score_boost_weight: 0.45
   score_agreement_bonus: 0.2
 
   # ---- Risk Watcher (бывший Profit Watcher: TP + SL в одном loop) ----
@@ -100,7 +100,7 @@ schedule:
   # *_min_hold_minutes после открытия позиции (антишум).
   profit_watcher_enabled: true
   profit_watcher_interval_seconds: 120      # как часто опрашивать цены (общий для TP и SL)
-  profit_watcher_take_profit_pct: 1.54       # порог фиксации прибыли, % #ВАЖНО
+  profit_watcher_take_profit_pct: 1.18       # порог фиксации прибыли, % #ВАЖНО
   profit_watcher_min_hold_minutes: 1        # антишум TP: не дёргать только что открытые позиции
   profit_watcher_replace_after_close: true  # докупать ли замену через мини-цикл (для обоих триггеров)
   profit_watcher_replace_max_position_rub: 350000  # максимум на одну новую ногу watcher'а
@@ -108,7 +108,7 @@ schedule:
 
   # Stop Loss — часть того же risk watcher'а.
   stop_loss_enabled: true                   # включить SL-ветку в risk watcher'е
-  stop_loss_pct: 0.8                       # положительное число; триггер при PnL ≤ -0.47% #ВАЖНО
+  stop_loss_pct: 0.73                       # положительное число; триггер при PnL ≤ -0.47% #ВАЖНО
   stop_loss_min_hold_minutes: 1             # антишум SL (обычно меньше, чем у TP)
   stop_loss_apply_to_shorts: true           # SL действует и на шорты (убыток = цена выросла)
 
@@ -137,8 +137,8 @@ schedule:
   # Отдельный цикл: каждый час ищет позиции старше 5.5 часов с PnL > 0 и закрывает их.
   time_checker_enabled: true
   time_checker_interval_seconds: 3700      # каждый час
-  time_checker_max_hold_minutes: 370        # 5.5 часов
-  time_checker_min_profit_pct: 0.14        # минимальный PnL% для закрытия (защита от комиссии)
+  time_checker_max_hold_minutes: 700        # 5.5 часов
+  time_checker_min_profit_pct: 0.16        # минимальный PnL% для закрытия (защита от комиссии)
 
   # ---- Graceful Shutdown ----
   # При SIGTERM (docker stop) закрыть все позиции у брокера перед выходом.
